@@ -56,12 +56,20 @@ class App:
     def start(self):
         log.info("Dimmarr %s starting (Python %s, config %s)", __version__, platform.python_version(), self.config_dir)
         log.info("ffmpeg: %s", self.ffmpeg_version())
-        n = self.cleanup_leftovers()
-        if n:
-            log.info("Removed %d leftover temporary files from an earlier stop", n)
-        threading.Thread(target=self._worker, args=("fast", False), daemon=True, name="worker-fast").start()
-        for i in range(max(1, int(self.cfg["workers"]))):
-            threading.Thread(target=self._worker, args=(f"bulk{i + 1}", True), daemon=True, name=f"worker-bulk{i + 1}").start()
+        def begin():
+            # the clean-up walks the whole library, which can take a while on big or sleeping disks: the web UI
+            # is already up meanwhile, but no file is worked on before leftovers of an earlier stop are sorted out
+            try:
+                n = self.cleanup_leftovers()
+                if n:
+                    log.info("Removed %d leftover temporary files from an earlier stop", n)
+            except Exception:
+                log.error("Startup clean-up failed\n%s", traceback.format_exc())
+            threading.Thread(target=self._worker, args=("fast", False), daemon=True, name="worker-fast").start()
+            for i in range(max(1, int(self.cfg["workers"]))):
+                threading.Thread(target=self._worker, args=(f"bulk{i + 1}", True), daemon=True,
+                                 name=f"worker-bulk{i + 1}").start()
+        threading.Thread(target=begin, daemon=True, name="startup").start()
         self._task("Library Scan", lambda: self.cfg["scanInterval"] * 60, self.scan, first_delay=20)
         self._task("Bazarr Check", lambda: self.cfg.conn("bazarr")["pollSeconds"], self.poll_bazarr, first_delay=10,
                    enabled=lambda: self.cfg.conn("bazarr")["enabled"])
@@ -961,6 +969,9 @@ class App:
             nb += 1
         if nb:
             logging.getLogger("dimmarr.tasks").info("Housekeeping: %d backups of deleted videos removed", nb)
+        nl = engine.luma_tidy(self.config_dir, self._gone)
+        if nl:
+            logging.getLogger("dimmarr.tasks").info("Housekeeping: %d brightness measurements of deleted videos removed", nl)
         poster_dir = os.path.join(self.config_dir, "cache", "posters")
         n = 0
         for d, _, files in os.walk(poster_dir):

@@ -342,17 +342,27 @@ def measure(path, cfg, tmpdir, duration=0.0):
             last = y
     return 0.0, step, ys
 
-def luma_key(path, v, cfg):
-    ident = "|".join(str(x) for x in (path, v.get("codec_name"), v.get("width"), v.get("height"), v.get("pix_fmt")))
+def _luma_variant(v, cfg):
+    """what a measurement depends on besides the file: the picture format and how it was measured"""
+    ident = "|".join(str(x) for x in (v.get("codec_name"), v.get("width"), v.get("height"), v.get("pix_fmt")))
     if int(cfg["sampleFps"]) != 4 or int(cfg["sampleWidth"]) != 480:
         ident += f"|{cfg['sampleFps']}|{cfg['sampleWidth']}"
     if quick_measuring(cfg):
         ident += "|keys"               # a quick measurement is not reused when thorough measuring is asked for
-    return hashlib.sha1(ident.encode()).hexdigest()
+    return ident
+
+def luma_key(path, v, cfg):
+    return hashlib.sha1(f"{path}|{_luma_variant(v, cfg)}".encode()).hexdigest()
 
 def _luma_file(path, v, cfg, state_dir):
     d = os.path.join(state_dir, "luma"); os.makedirs(d, exist_ok=True)
     return os.path.join(d, luma_key(path, v, cfg) + ".bin")
+
+def _luma_link(v, cfg, state_dir, vsig):
+    """a note 'the file with this identity was measured under that name': a renamed video (same size, time and
+    inode) finds its measurement again instead of being measured a second time"""
+    d = os.path.join(state_dir, "luma", "by-file"); os.makedirs(d, exist_ok=True)
+    return os.path.join(d, hashlib.sha1(f"{vsig}|{_luma_variant(v, cfg)}".encode()).hexdigest())
 
 def _luma_read(f):
     hdr, body = zlib.decompress(slurp(f, "rb")).split(b"\n", 1)
@@ -367,6 +377,16 @@ def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0
     """brightness timeline; the cache is only used for the exact file it was measured on (or Dimmarr's remuxes of
     it), so a replaced video (an upgrade with the same resolution) is measured again"""
     f = _luma_file(path, v, cfg, state_dir)
+    link = _luma_link(v, cfg, state_dir, vsig) if vsig else None
+    if not os.path.exists(f) and link and os.path.exists(link):
+        old = os.path.join(os.path.dirname(f), slurp(link).strip() + ".bin")
+        if os.path.exists(old):
+            h, body = _luma_read(old)
+            if vsig in h.get("sigs", []):
+                _luma_write(f, dict(h, path=path), body)
+                os.remove(old)
+                spit(link, os.path.basename(f)[:-4])
+                log.info("  the video was renamed; its brightness measurement is kept")
     if os.path.exists(f):
         h, body = _luma_read(f)
         if vsig in h.get("sigs", []):
@@ -380,6 +400,8 @@ def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0
     a = array.array("H", [min(65535, round(y * 100)) for y in ys])
     ys = [y / 100 for y in a]          # exactly what the cache returns -> same colors next time
     _luma_write(f, {"t0": s0, "step": step, "kind": luma_kind(v), "path": path, "sigs": [vsig]}, a.tobytes())
+    if link:
+        spit(link, os.path.basename(f)[:-4])
     log.info("  measured %d samples in %.0fs", len(ys), time.time() - t)
     return s0, step, ys, False
 
@@ -390,6 +412,36 @@ def luma_add_sig(path, v, cfg, state_dir, new_sig):
         h, body = _luma_read(f)
         h["sigs"] = (h.get("sigs", []) + [new_sig])[-10:]
         _luma_write(f, h, body)
+        spit(_luma_link(v, cfg, state_dir, new_sig), os.path.basename(f)[:-4])
+
+def luma_tidy(state_dir, gone, keep_days=30):
+    """housekeeping: measurements of videos that are gone (gone(path) says so - a share that is merely not
+    mounted must not count) and were not used for a while are deleted, and so are notes that lead nowhere.
+    Returns how many measurements were removed."""
+    d = os.path.join(state_dir, "luma")
+    notes = os.path.join(d, "by-file")
+    removed = 0
+    if not os.path.isdir(d):
+        return 0
+    for name in os.listdir(d):
+        f = os.path.join(d, name)
+        if not name.endswith(".bin"):
+            continue
+        try:
+            h, _ = _luma_read(f)
+            if h.get("path") and time.time() - os.path.getmtime(f) > keep_days * 86400 and gone(h["path"]):
+                os.remove(f); removed += 1
+        except Exception:
+            continue
+    if os.path.isdir(notes):
+        for name in os.listdir(notes):
+            n = os.path.join(notes, name)
+            try:
+                if not os.path.exists(os.path.join(d, slurp(n).strip() + ".bin")):
+                    os.remove(n)
+            except OSError:
+                pass
+    return removed
 
 # ---------------------------------------------------------------- subtitle text
 def read_text(path, encodings, lang=None):
@@ -477,11 +529,18 @@ def color_for(lvl, cfg):
 
 def cue_levels(cues, t0, step, ys, kind, cfg):
     rows = []
-    for a, b, text in cues:
+    tol = float(cfg.get("timingTolerance") or 0)
+    def brightness(a, b):
         i0 = max(0, int(math.ceil((a - t0) / step)))
         i1 = min(len(ys) - 1, int(math.floor((b - t0) / step)))
         vals = ys[i0:i1 + 1] if i1 >= i0 else [ys[min(max(0, round((a - t0) / step)), len(ys) - 1)]]
-        nits = to_nits(statistics.fmean(vals), kind)
+        return to_nits(statistics.fmean(vals), kind)
+    for a, b, text in cues:
+        nits = brightness(a, b)
+        if tol > 0:
+            # a subtitle that is a little early or late can sit over the next shot: when the scene around the line
+            # is brighter than the line's own time span, go with the brighter one (too dark to read is worse)
+            nits = max(nits, brightness(a - tol, b + tol))
         rows.append([a, b, text, level(nits, cfg), nits])
     gap, mx = cfg["smoothGap"], int(cfg["smoothStep"])
     for i in range(1, len(rows)):

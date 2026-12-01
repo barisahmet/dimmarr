@@ -336,6 +336,33 @@ class ReviewFixes(unittest.TestCase):
         self.assertIsNone(E.load_or_measure("/x.mkv", v, c, self.d, "B", measure_ok=False), "replaced video: not reused")
         E.luma_add_sig("/x.mkv", v, c, self.d, "B")
         self.assertEqual(E.load_or_measure("/x.mkv", v, c, self.d, "B")[2], [1.0, 2.0], "our own remux keeps it")
+        # renamed by Sonarr/Radarr: the same file (same identity) under a new path keeps its measurement
+        self.assertEqual(E.load_or_measure("/renamed/y.mkv", v, c, self.d, "B", measure_ok=False)[2], [1.0, 2.0])
+        self.assertFalse(os.path.exists(f), "moved to the new name, not copied")
+        self.assertIsNone(E.load_or_measure("/other/z.mkv", v, c, self.d, "C", measure_ok=False), "another file: nothing")
+        self.assertIsNone(E.load_or_measure("/renamed2/y.mkv", dict(v, width=1280), c, self.d, "B", measure_ok=False),
+                          "another picture format: nothing")
+        # housekeeping: only measurements of videos that are really gone, and only old ones
+        f2 = E._luma_file("/renamed/y.mkv", v, c, self.d)
+        self.assertEqual(E.luma_tidy(self.d, lambda p: True), 0, "fresh: kept")
+        old = time.time() - 40 * 86400; os.utime(f2, (old, old))
+        self.assertEqual(E.luma_tidy(self.d, lambda p: False), 0, "the share is only unmounted: kept")
+        self.assertEqual(E.luma_tidy(self.d, lambda p: True), 1)
+        self.assertEqual(os.listdir(os.path.join(self.d, "luma", "by-file")), [], "notes that lead nowhere are removed")
+    def test_timing_tolerance(self):
+        ys = [16.0] * 40 + [235.0] * 40                    # dark for 10 s, then bright (4 samples per second)
+        cues = [(8.0, 9.5, "ends just before the cut"), (2.0, 3.0, "deep in the dark part")]
+        plain = E.cue_levels(cues, 0.0, .25, ys, "sdr", cfg(smoothStep=255))
+        tol = E.cue_levels(cues, 0.0, .25, ys, "sdr", cfg(smoothStep=255, timingTolerance=1.0))
+        self.assertEqual(plain[0][3], plain[1][3], "without tolerance both are dark")
+        self.assertGreater(tol[0][3], plain[0][3], "near the cut: the brighter side counts")
+        self.assertEqual(tol[1][3], plain[1][3], "away from the cut nothing changes")
+        c = C.Config(os.path.join(self.d, "c.json"))
+        fp = c.style_fingerprint()
+        c.update({"timingTolerance": 0.5}, W.hash_password)
+        self.assertNotEqual(c.style_fingerprint(), fp)
+        c.update({"timingTolerance": 0}, W.hash_password)
+        self.assertEqual(c.style_fingerprint(), fp, "off = files dimmed before the setting existed stay up to date")
 
 class Measuring(unittest.TestCase):
     """measure(): which parts of a video are decoded at once, and how the samples become one timeline"""

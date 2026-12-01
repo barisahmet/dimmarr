@@ -1,5 +1,5 @@
 """HTTP server: the single-page UI, the login page and the JSON API (/api/v1, X-Api-Key or session)."""
-import base64, hashlib, hmac, io, ipaddress, json, logging, mimetypes, os, secrets, threading, time, urllib.parse, zipfile
+import base64, hashlib, hmac, ipaddress, json, logging, mimetypes, os, secrets, shutil, tempfile, threading, time, urllib.parse, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, engine, languages as L, logs
@@ -114,6 +114,22 @@ def make_handler(app):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
+
+        def send_file(self, path, ctype, headers=None):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(os.path.getsize(path)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, 1 << 20)
+
+        def secure(self):
+            """'; Secure' for cookies when the visitor came over https (through a reverse proxy)"""
+            return "; Secure" if self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https" else ""
 
         def redirect(self, to, headers=None):
             h = {"Location": to}
@@ -239,7 +255,7 @@ def make_handler(app):
                 login_fail.pop(ip, None)
                 age = SESSION_DAYS * 86400 if b.get("rememberMe") else None
                 cookie = f"dimmarr_session={session_token(user)}; Path=/; HttpOnly; SameSite=Lax" + \
-                         (f"; Max-Age={age}" if age else "")
+                         (f"; Max-Age={age}" if age else "") + self.secure()
                 log.info("Login: %s from %s", user, ip)
                 ret = b.get("returnUrl") or "/"
                 if not ret.startswith("/") or ret.startswith("//"):
@@ -290,26 +306,32 @@ def make_handler(app):
                                          {"Content-Disposition": f'attachment; filename="{name}"'})
                     return self.send(200, logs.log_files(A.config_dir))
                 if sub == "backup":
-                    buf = io.BytesIO()
-                    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-                        z.write(cfg.path, "config.json")
-                        snap = os.path.join(A.config_dir, "tmp", "backup.db")
-                        os.makedirs(os.path.dirname(snap), exist_ok=True)
-                        if os.path.exists(snap):
-                            os.remove(snap)
-                        with A.db.lock:
-                            A.db.c.execute("vacuum into ?", (snap,))
-                        z.write(snap, "dimmarr.db"); os.remove(snap)
-                        bdir = os.path.join(A.config_dir, "backups")      # originals of overwritten subtitles
-                        for d, _, files in os.walk(bdir):
-                            for f in files:
-                                if not f.endswith(".tmp"):
-                                    fp = os.path.join(d, f)
-                                    z.write(fp, os.path.relpath(fp, A.config_dir))
-                    name = time.strftime("dimmarr_backup_%Y.%m.%d_%H.%M.%S.zip")
-                    log.info("Backup downloaded")
-                    return self.send(200, buf.getvalue(), "application/zip",
-                                     {"Content-Disposition": f'attachment; filename="{name}"'})
+                    # written to a file and sent in pieces: with many overwritten subtitles it would not fit
+                    # comfortably in the memory of a small machine
+                    tmp = os.path.join(A.config_dir, "tmp"); os.makedirs(tmp, exist_ok=True)
+                    fd, zpath = tempfile.mkstemp(prefix="backup-", suffix=".zip", dir=tmp)
+                    os.close(fd)
+                    snap = zpath + ".db"
+                    try:
+                        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+                            z.write(cfg.path, "config.json")
+                            with A.db.lock:
+                                A.db.c.execute("vacuum into ?", (snap,))
+                            z.write(snap, "dimmarr.db")
+                            bdir = os.path.join(A.config_dir, "backups")      # originals of overwritten subtitles
+                            for d, _, files in os.walk(bdir):
+                                for f in files:
+                                    if not f.endswith(".tmp"):
+                                        fp = os.path.join(d, f)
+                                        z.write(fp, os.path.relpath(fp, A.config_dir))
+                        name = time.strftime("dimmarr_backup_%Y.%m.%d_%H.%M.%S.zip")
+                        log.info("Backup downloaded")
+                        return self.send_file(zpath, "application/zip",
+                                              {"Content-Disposition": f'attachment; filename="{name}"'})
+                    finally:
+                        for p in (zpath, snap):
+                            if os.path.exists(p):
+                                os.remove(p)
                 if sub == "updates":
                     if method == "POST":
                         A.check_update()

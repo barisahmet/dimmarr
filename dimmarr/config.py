@@ -64,6 +64,7 @@ SECTIONS = [
         S("stripColors", "bool", "Remove Original Colors", True),
         S("smoothStep", "number", "Flicker Limit", 40, min=0, max=255),
         S("smoothGap", "number", "Flicker Gap", 1.0, min=0, max=10, step=0.1, unit="s", advanced=True),
+        S("timingTolerance", "number", "Timing Tolerance", 0.0, min=0, max=3, step=0.1, unit="s", advanced=True),
         S("assFont", "text", "Font", "Arial", showIf={"outputFormat": "ass"}),
         S("assSize", "number", "Font Size", 64, showIf={"outputFormat": "ass"}, min=10, max=200),
         S("assOutline", "number", "Outline", 2.5, showIf={"outputFormat": "ass"}, min=0, max=10, step=0.5),
@@ -137,7 +138,7 @@ CONNECTIONS = {
 }
 
 STYLE_KEYS = ["darkNits", "brightNits", "darkColor", "brightColor", "curve", "gamma", "bold", "keepItalics",
-              "stripColors", "smoothStep", "smoothGap", "outputFormat", "assFont", "assSize", "assOutline",
+              "stripColors", "smoothStep", "smoothGap", "timingTolerance", "outputFormat", "assFont", "assSize", "assOutline",
               "assShadow", "assMarginV", "sampleFps", "sampleWidth"]
 
 from . import docs as _docs
@@ -303,6 +304,8 @@ class Config:
     def style_fingerprint(self):
         with self.lock:
             s = {k: self.data[k] for k in STYLE_KEYS}
+        if not s["timingTolerance"]:
+            del s["timingTolerance"]       # off = the colors of files dimmed before this setting existed
         return hashlib.sha1(json.dumps(s, sort_keys=True).encode()).hexdigest()[:12]
 
     def schema(self):

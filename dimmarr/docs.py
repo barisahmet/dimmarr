@@ -155,6 +155,12 @@ DOCS = {
         "between gray and white. This limits the jump (on a scale from 0 to 255). 0 means no limit."),
     "smoothGap": ("How close two lines must be for the Flicker Limit.",
         "Lines with less than this many seconds between them count as right after each other."),
+    "timingTolerance": ("For subtitles that are a little early or late.",
+        "A subtitle that isn't perfectly in sync can reach into the next shot. If that shot is much brighter, a "
+        "line dimmed for the dark shot is hard to read there.\n\n"
+        "With a tolerance, Dimmarr also looks this many seconds before and after each line and, if the scene "
+        "there is brighter, uses the brighter color. 0 turns this off. Half a second is a good value if your "
+        "subtitles are often slightly off."),
     "assFont": ("Font for ASS subtitles.", "Your player needs to have this font. If it doesn't, it uses its own."),
     "assSize": ("Text size for ASS subtitles.", "Measured for a 1080p picture; players scale it for other sizes."),
     "assOutline": ("Thickness of the black edge around the letters.", "In pixels on a 1080p picture. 0 means no edge."),
