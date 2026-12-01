@@ -704,7 +704,7 @@ function visible(f, vals) {
 }
 function formRow(f, input, cls = "") {
   // label | input | "?" - the help marks line up in their own column on the right
-  const row = h(`<div class="form-row ${cls}"><label>${esc(f.label)}</label></div>`);
+  const row = h(`<div class="form-row ${cls}"><label>${esc(f.label)}${f.experimental ? ' <span class="exp" title="New and not tried on many setups yet. Read the ? before you turn it on.">Experimental</span>' : ""}</label></div>`);
   input.classList.add("fv");
   row.appendChild(input);
   if (f.details) row.appendChild(h(`<div class="qcell"><span class="q" tabindex="0" role="button" aria-label="More about ${esc(f.label)}" data-tip="${esc(f.details)}" data-tip-title="${esc(f.label)}">?</span></div>`));
@@ -981,7 +981,7 @@ route(/^\/settings\/(media|subtitles|dimming|processing|general|ui)$/, async (m,
     }
     c.appendChild(fs);
     if (sec.id === "dimming") c.appendChild(h(`<div id="dimDemo">${dimmingDemo(vals)}</div>`));
-    if (sec.id === "subtitles") c.appendChild(h(`<div class="alert info">${icon("info")}<div>Text subtitles are dimmed line by line: SRT, ASS, WebVTT and MP4 text, as a file or inside the video. The picture subtitles of Blu-ray discs (PGS) can be darkened too, see Dim Picture Subtitles below. DVD subtitles (VobSub) can't.</div></div>`));
+    if (sec.id === "subtitles") c.appendChild(h(`<div class="alert info">${icon("info")}<div>Text subtitles are dimmed line by line: SRT, ASS, WebVTT and MP4 text, as a file or inside the video. The picture subtitles of Blu-ray discs (PGS) can be darkened too (experimental), see Dim Picture Subtitles below. DVD subtitles (VobSub) can't.</div></div>`));
     if (sec.id === "general") c.appendChild(h(`<div class="alert info">${icon("info")}<div>Bind Address, Port and URL Base take effect after a restart (System → Status → Restart).</div></div>`));
   }
   draw();

@@ -61,7 +61,10 @@ DOCS = {
     "includeUndetermined": ("Also dim tracks that don't say what language they are.",
         "Some tracks inside a video have no language set (shown as 'und'). Dimmarr skips them because it can't "
         "tell what they are. Turn this on to dim them anyway."),
-    "pictureSubtitles": ("Also dim the picture subtitles of Blu-ray discs.",
+    "pictureSubtitles": ("New: try it on one film and check it on your player first.",
+        "EXPERIMENTAL. This is new. It was tried on the subtitles of real discs and looked at through ffmpeg's "
+        "decoder, but not yet on many players. Try it on one film and look at the result on your own player "
+        "before you use it on a library; Undo Dimming takes the track out again.\n\n"
         "Discs carry their subtitles as pictures (PGS), not as text. There is no text to recolor, but every "
         "picture is drawn with a handful of colors, and Dimmarr can darken those by the same amount it would dim "
         "a line of text.\n\n"
@@ -189,7 +192,10 @@ DOCS = {
         "• CPU only: works everywhere, slowest.\n\n"
         "If the graphics card can't read a certain video, Dimmarr uses the processor for that one. The first "
         "time it meets a new kind of video, it also measures a few seconds both ways and only trusts the "
-        "graphics card if the results agree."),
+        "graphics card if the results agree.\n\n"
+        "EXPERIMENTAL: Intel and AMD graphics (VAAPI). They have not been tried on real hardware yet; the check "
+        "above is the safety net. If measuring fails or subtitles come out oddly bright or dark, choose CPU only "
+        "and please open an issue."),
     "vaapiDevice": ("The graphics device VAAPI uses.", "This is almost always /dev/dri/renderD128."),
     "decoders": ("With a graphics card: parts of a video measured at once.",
         "A long video is split into this many parts, and the parts are measured side by side. Many graphics cards "

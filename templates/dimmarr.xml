@@ -15,7 +15,7 @@
   <ReadMe>https://github.com/barisahmet/dimmarr#readme</ReadMe>
   <Category>MediaApp:Video Tools:Utilities</Category>
   <ExtraSearchTerms>subtitles subtitle dim dimming hdr oled bazarr sonarr radarr plex arr</ExtraSearchTerms>
-  <Requires>Nothing. A graphics card makes measuring much faster: for NVIDIA, install the Nvidia-Driver plugin and add --runtime=nvidia to Extra Parameters; for Intel or AMD, add the device /dev/dri.</Requires>
+  <Requires>Nothing. A graphics card makes measuring much faster: for NVIDIA, install the Nvidia-Driver plugin and add --runtime=nvidia to Extra Parameters; for Intel or AMD (experimental), add the device /dev/dri.</Requires>
   <License>GPL-3.0</License>
   <Screenshot>https://raw.githubusercontent.com/barisahmet/dimmarr/main/docs/before-after.jpg</Screenshot>
   <Config Name="Web UI" Target="7979" Default="7979" Mode="tcp" Description="Port of the web page." Type="Port" Display="always" Required="true" Mask="false"/>

@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-Picture subtitles from Blu-ray discs (PGS) can now be dimmed too; it's off until you turn it on under Settings → Subtitles.
+Experimental: picture subtitles from Blu-ray discs (PGS) can now be dimmed too; it's off until you turn it on under Settings → Subtitles.
 
 ## 0.2.1
 

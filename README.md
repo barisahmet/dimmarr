@@ -39,7 +39,8 @@ every subtitle Bazarr downloads later, gets dimmed by itself. For the library yo
   dimmed one, for the people you share with too if you like.
 - **It runs on small machines.** No graphics card needed. Work on your existing library runs in the background
   at the lowest priority, so nobody's stream stutters, and a new download always goes first. If there is a
-  graphics card (NVIDIA, Intel or AMD), Dimmarr uses it: a two-hour 4K movie is then measured in about a minute.
+  graphics card, Dimmarr uses it: a two-hour 4K movie is then measured in about a minute (NVIDIA; Intel and AMD
+  support is experimental).
 - **It tells you when something's wrong.** A message on Discord, ntfy or your own webhook when a file fails or a
   connection breaks.
 
@@ -87,7 +88,7 @@ services:
     #           count: all
     #           capabilities: [gpu]
 
-    # Intel / AMD graphics (optional, much faster)
+    # Intel / AMD graphics (optional, much faster; experimental)
     # devices:
     #   - /dev/dri:/dev/dri
 ```
@@ -179,11 +180,14 @@ too long, choose *Quick* under Settings → Processing: key frames only, three t
 hundred end up a shade off.
 
 With a graphics card (NVIDIA, or Intel/AMD through VAAPI) Dimmarr reads every frame and still needs only about a
-minute for a 4K movie. It picks the card up by itself once the container can see it.
+minute for a 4K movie. It picks the card up by itself once the container can see it. Intel and AMD support is
+experimental: it hasn't been tried on real hardware yet, and Dimmarr checks the card's results against the
+processor's before it trusts them.
 
 **What about PGS or VobSub subtitles?**
 Those are pictures of text, not text. For PGS, the kind on Blu-ray discs, Dimmarr can darken the colors every
-picture is drawn with, by the same amount it would dim a line of text. It's off by default (Settings → Subtitles
+picture is drawn with, by the same amount it would dim a line of text. This is experimental: it hasn't been
+tried on many players yet, so try one film first. It's off by default (Settings → Subtitles
 → Dim Picture Subtitles), it only happens for a language that has no text subtitle, and the result is always a
 track inside the MKV, because media servers don't read picture subtitles from a separate file. VobSub, the DVD
 kind, is skipped.

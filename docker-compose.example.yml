@@ -23,6 +23,6 @@ services:
     #           count: all
     #           capabilities: [gpu]
 
-    # Intel / AMD graphics (optional, much faster)
+    # Intel / AMD graphics (optional, much faster; experimental)
     # devices:
     #   - /dev/dri:/dev/dri
