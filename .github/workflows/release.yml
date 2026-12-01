@@ -36,7 +36,19 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+      - name: Release notes from the changelog
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          text = open("CHANGELOG.md").read()
+          m = re.search(rf"^## {re.escape(version)}\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+          assert m and m.group(1).strip(), f"CHANGELOG.md has no section for {version}"
+          # the changelog is wrapped for reading as a file; a release shows every line break
+          open("notes.md", "w").write(re.sub(r"\n +(?=\S)", " ", m.group(1).strip()) + "\n")
+          EOF
       - name: GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: notes.md
           generate_release_notes: true

@@ -1,5 +1,5 @@
 """Unit tests: no media, no GPU, no network. python3 -m unittest discover -s tests -p 'test_unit.py'"""
-import json, logging, os, shutil, sys, tempfile, threading, time, unittest
+import subprocess, json, logging, os, shutil, sys, tempfile, threading, time, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from dimmarr import config as C, db as DBM, engine as E, integrations as I, languages as L, logs as LG, web as W
 
@@ -336,6 +336,15 @@ class ReviewFixes(unittest.TestCase):
         self.assertIsNone(E.load_or_measure("/x.mkv", v, c, self.d, "B", measure_ok=False), "replaced video: not reused")
         E.luma_add_sig("/x.mkv", v, c, self.d, "B")
         self.assertEqual(E.load_or_measure("/x.mkv", v, c, self.d, "B")[2], [1.0, 2.0], "our own remux keeps it")
+        # a measurement from before 0.2.1 that lost the start of the film (one value where it should be) is redone
+        cut = E._luma_file("/cut.mkv", v, c, self.d)
+        E._luma_write(cut, {"t0": 0, "step": .25, "kind": "sdr", "path": "/cut.mkv", "sigs": ["A"]},
+                      array.array("H", [1600] * 4000 + [1700, 2600]).tobytes())
+        self.assertIsNone(E.load_or_measure("/cut.mkv", v, c, self.d, "A", measure_ok=False))
+        E._luma_write(cut, {"t0": 0, "step": .25, "kind": "sdr", "path": "/cut.mkv", "sigs": ["A"], "whole": True},
+                      array.array("H", [1600] * 4000 + [1700, 2600]).tobytes())
+        self.assertEqual(len(E.load_or_measure("/cut.mkv", v, c, self.d, "A", measure_ok=False)[2]), 4002,
+                         "a film that really starts black, measured by a version that checks: kept")
         # renamed by Sonarr/Radarr: the same file (same identity, same content) under a new path keeps its measurement
         a, b2, other = (os.path.join(self.d, n) for n in ("a.mkv", "renamed.mkv", "other.mkv"))
         with open(a, "wb") as fh: fh.write(b"video" * 1000)
@@ -386,21 +395,21 @@ class Measuring(unittest.TestCase):
         E._measure_parts, E._have_nvidia, E._verify_hw = self.orig, self.have, self.verify
         E.HW_CHECKED.clear(); E.GPU_STATE["distrusted"] = None
     def fake(self, answer):
-        def f(mode, path, cfg, tmpdir, parts, skip="noref"):
+        def f(mode, path, cfg, parts, skip="noref"):
             self.calls.append((mode, list(parts)))
             self.skips.append(skip)
             return answer(mode, parts)
         E._measure_parts = f
     def test_long_video_is_measured_in_parts(self):
         self.fake(lambda mode, parts: ([(s + i * 0.25, 10.0) for s, n in parts for i in range(int(n * 4))], None))
-        t0, step, ys = E.measure("/x.mkv", cfg(decoders=3, gpu="nvidia"), "/tmp", duration=1800.0)
+        t0, step, ys = E.measure("/x.mkv", cfg(decoders=3, gpu="nvidia"), duration=1800.0)
         self.assertEqual(self.calls, [("nvidia", [(0.0, 600.0), (600.0, 600.0), (1200.0, 600.0)])])
         self.calls.clear()
         self.fake(lambda mode, parts: ([(i * 0.25, 10.0) for i in range(7200)], None))
-        E.measure("/x.mkv", cfg(decoders=3, gpu="cpu"), "/tmp", duration=1800.0)
+        E.measure("/x.mkv", cfg(decoders=3, gpu="cpu"), duration=1800.0)
         self.assertEqual(self.calls, [("cpu", [(None, None)])], "the processor measures one piece at a time")
         self.assertEqual(self.skips[-1], "nokey", "and only key frames, unless thorough measuring is chosen")
-        E.measure("/x.mkv", cfg(decoders=3, gpu="cpu", measureMode="full"), "/tmp", duration=1800.0)
+        E.measure("/x.mkv", cfg(decoders=3, gpu="cpu", measureMode="full"), duration=1800.0)
         self.assertEqual(self.skips[-1], "noref")
         v = {"codec_name": "hevc", "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
         self.assertNotEqual(E.luma_key("/x.mkv", v, cfg(gpu="cpu")), E.luma_key("/x.mkv", v, cfg(gpu="cpu", measureMode="full")),
@@ -408,20 +417,61 @@ class Measuring(unittest.TestCase):
         self.assertEqual((t0, step, len(ys)), (0.0, 0.25, 7200))
     def test_short_or_unindexed_video_in_one_go(self):
         self.fake(lambda mode, parts: ([(i * 0.25, 1.0) for i in range(20000)], None))
-        E.measure("/x.mkv", cfg(decoders=4, gpu="nvidia"), "/tmp", duration=500.0)
-        E.measure("/x.avi", cfg(decoders=4, gpu="nvidia"), "/tmp", duration=5000.0)
-        E.measure("/x.mkv", cfg(decoders=1, gpu="nvidia"), "/tmp", duration=5000.0)
+        E.measure("/x.mkv", cfg(decoders=4, gpu="nvidia"), duration=500.0)
+        E.measure("/x.avi", cfg(decoders=4, gpu="nvidia"), duration=5000.0)
+        E.measure("/x.mkv", cfg(decoders=1, gpu="nvidia"), duration=5000.0)
         self.assertEqual([c[1] for c in self.calls], [[(None, None)]] * 3)
     def test_parts_that_miss_some_of_the_video_are_not_trusted(self):
-        self.fake(lambda mode, parts: ([(0.0, 5.0), (0.25, 6.0)], None))        # far too few samples for 30 minutes
-        t0, step, ys = E.measure("/x.mkv", cfg(decoders=2, gpu="nvidia"), "/tmp", duration=1800.0)
+        some = [(i * 0.25, 5.0) for i in range(5800)]                           # 1450 of 1800 seconds
+        self.fake(lambda mode, parts: (some, None))
+        t0, step, ys = E.measure("/x.mkv", cfg(decoders=2, gpu="nvidia"), duration=1800.0)
         self.assertEqual([len(c[1]) for c in self.calls], [2, 1], "measured again in one piece")
         self.assertEqual(self.skips, ["noref", None], "and with every frame")
-        self.assertEqual(ys, [5.0, 6.0])
+        self.assertEqual(len(ys), 5800, "most of the video: the rest takes the last value")
+    def test_a_measurement_of_a_fraction_of_the_video_is_refused(self):
+        # what a change of picture format near the end left behind before 0.2.1: only the last seconds
+        for samples in ([(1795.0 + i * 0.25, 16.0) for i in range(20)], [(0.0, 5.0), (0.25, 6.0)]):
+            self.fake(lambda mode, parts: (samples, None))
+            with self.assertRaisesRegex(RuntimeError, "only covers"):
+                E.measure("/x.mkv", cfg(gpu="cpu", measureMode="full"), duration=1800.0)
+        # a picture that ends before the sound does, or key frames far apart in a short clip, is not that
+        self.fake(lambda mode, parts: ([(i * 0.25, 5.0) for i in range(4000)], None))
+        self.assertEqual(len(E.measure("/x.mkv", cfg(gpu="cpu", measureMode="full"), duration=1800.0)[2]), 4000)
+        self.fake(lambda mode, parts: ([(0.0, 5.0), (10.0, 9.0)], None))
+        self.assertEqual(len(E.measure("/x.mkv", cfg(gpu="cpu"), duration=20.0)[2]), 41)
+        # a video with next to no key frames cannot be measured quickly: every frame is looked at instead
+        self.skips.clear()
+        self.fake(lambda mode, parts: ([(0.0, 5.0)] if self.skips[-1] == "nokey" else [(i * 0.25, 7.0) for i in range(720)], None))
+        self.assertEqual(len(E.measure("/x.mkv", cfg(gpu="cpu"), duration=180.0)[2]), 720)
+        self.assertEqual(self.skips, ["nokey", None])
+    def test_a_rewrite_that_moved_a_subtitle_is_refused(self):
+        keep = E.run, E.probe
+        E.probe = lambda p: {"streams": [{"index": 0, "codec_type": "video"}, {"index": 1, "codec_type": "audio"},
+                                         {"index": 2, "codec_type": "subtitle"}]}
+        def said(text):
+            E.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", text)
+            return E._mux(["ffmpeg", "out.mkv"])
+        try:
+            said("[in#0/matroska] Could not find codec parameters for stream 7 (Subtitle: hdmv_pgs_subtitle)\n")
+            said("[aost#0:1/copy @ 0x1] Non-monotonic DTS; previous: 9, current: 8; changing to 9. This may result in ...\n")
+            for line in ("[sost#0:2/copy @ 0x1] Non-monotonic DTS; previous: 68943, current: 65148; changing to 68943.",
+                         "[matroska @ 0x1] Non-monotonic DTS in output stream 0:2; previous: 68943, current: 65148; changing",
+                         "[matroska @ 0x1] Invalid DTS: 120000 PTS: 20000 in output stream 0:2, replacing by guess",
+                         "Non-monotonic DTS somewhere, said in a way Dimmarr does not know"):
+                with self.assertRaisesRegex(E.CannotRewrite, "cannot copy it", msg=line):
+                    said(line + "\n")
+        finally:
+            E.run, E.probe = keep
+    def test_samples_are_read_from_ffmpegs_output(self):
+        text = ("frame:0    pts:0       pts_time:0\nlavfi.signalstats.YAVG=16.0056\n"
+                "frame:1    pts:250     pts_time:0.25\nlavfi.signalstats.YAVG=235.5\n")
+        self.assertEqual(E._read_samples(text, 600.0), [(600.0, 16.0056), (600.25, 235.5)])
+        cmd = E._measure_cmd("cpu", "/x.mkv", cfg(), 600.0, 30.0)
+        self.assertIn("file=-", cmd[cmd.index("-vf") + 1], "to standard output: a file is emptied when the picture format changes")
     def test_holes_and_fallback_to_cpu(self):
         E.GPU_STATE.update(fallbacks=0, last_fallback=None, mode=None)
         self.fake(lambda mode, parts: (None, "no device") if mode == "nvidia" else ([(0.5, 7.0), (1.25, 9.0)], None))
-        t0, step, ys = E.measure("/x.mkv", cfg(gpu="nvidia"), "/tmp")
+        t0, step, ys = E.measure("/x.mkv", cfg(gpu="nvidia"))
         self.assertEqual([c[0] for c in self.calls], ["nvidia", "cpu"])
         self.assertEqual((E.GPU_STATE["fallbacks"], E.GPU_STATE["mode"]), (1, "cpu"))
         self.assertEqual(ys, [7.0, 7.0, 7.0, 7.0, 7.0, 9.0], "a late start and a gap take the nearest value before")
@@ -429,7 +479,7 @@ class Measuring(unittest.TestCase):
         self.calls.clear()
         self.fake(lambda mode, parts: (None, "broken file"))
         with self.assertRaises(RuntimeError):
-            E.measure("/x.mkv", cfg(gpu="cpu"), "/tmp")
+            E.measure("/x.mkv", cfg(gpu="cpu"))
         self.assertEqual(len(self.calls), 2, "tried once more with every frame before giving up")
 
     def test_hardware_decoder_is_checked_against_software(self):
@@ -437,21 +487,21 @@ class Measuring(unittest.TestCase):
         v = {"codec_name": "hevc", "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084"}
         good = [(540.0 + i * 0.25, 60.0 + i) for i in range(32)]
         self.fake(lambda mode, parts: (good, None))
-        self.assertTrue(E._verify_hw("vaapi", "/x.mkv", cfg(), "/tmp", 1800.0, v))
+        self.assertTrue(E._verify_hw("vaapi", "/x.mkv", cfg(), 1800.0, v))
         self.assertEqual([c[0] for c in self.calls], ["vaapi", "cpu"]); self.assertEqual(self.calls[0][1], [(540, 8.0)])
-        self.assertTrue(E._verify_hw("vaapi", "/x.mkv", cfg(), "/tmp", 1800.0, v)); self.assertEqual(len(self.calls), 2, "once per kind")
+        self.assertTrue(E._verify_hw("vaapi", "/x.mkv", cfg(), 1800.0, v)); self.assertEqual(len(self.calls), 2, "once per kind")
         # a decoder that returns other values (e.g. a tone-mapped picture) is not used for that kind of video
         v2 = dict(v, codec_name="av1")
         self.fake(lambda mode, parts: ([(t, y + (30 if mode == "vaapi" else 0)) for t, y in good], None))
         with self.assertLogs("dimmarr.engine", "WARNING"):
-            self.assertFalse(E._verify_hw("vaapi", "/x.mkv", cfg(), "/tmp", 1800.0, v2))
+            self.assertFalse(E._verify_hw("vaapi", "/x.mkv", cfg(), 1800.0, v2))
         c = cfg(gpu="vaapi")
         self.assertEqual(E.measure_modes(c, v2), ["cpu"]); self.assertEqual(E.measure_modes(c, v), ["vaapi", "cpu"])
         self.assertTrue(E.quick_measuring(c, v2)); self.assertFalse(E.quick_measuring(c, v))
         self.assertIn("vaapi for av1", E.GPU_STATE["distrusted"])
         # a decoder that cannot read the file at all is the normal fallback's business
         self.fake(lambda mode, parts: (None, "no device") if mode == "nvidia" else (good, None))
-        self.assertTrue(E._verify_hw("nvidia", "/x.mkv", cfg(), "/tmp", 1800.0, v))
+        self.assertTrue(E._verify_hw("nvidia", "/x.mkv", cfg(), 1800.0, v))
     def test_automatic_picks_intel_or_amd_graphics(self):
         keep = E._have_vaapi
         try:
@@ -476,7 +526,7 @@ class Measuring(unittest.TestCase):
             real = [16.0] * 40 + [235.0] * 40
             import array
             f = E._luma_file("/x.mkv", v, c, d)
-            E._luma_write(f, {"t0": 0.0, "step": .25, "kind": "sdr", "path": "/x.mkv", "sigs": ["A"]},
+            E._luma_write(f, {"t0": 0.0, "step": .25, "kind": "sdr", "path": "/x.mkv", "sigs": ["A"], "whole": True},
                           array.array("H", [round(y * 100) for y in keys]).tobytes())
             self.fake(lambda mode, parts: ([(a + i * .25, real[round((a + i * .25) / .25)]) for a, n in parts
                                             for i in range(int(n / .25)) if round((a + i * .25) / .25) < len(real)], None))
@@ -495,6 +545,15 @@ class Measuring(unittest.TestCase):
             luma3 = E.load_or_measure("/x.mkv", v, c, d, "A", measure_ok=False)
             luma4, looked = E.refine("/x.mkv", v, c, d, luma3, cues, "sdr")
             self.assertEqual((self.calls, looked), ([], 0.0)); self.assertEqual(luma4[2], luma2[2])
+            # a video whose clock starts at 3 s: the lines are 3 s later, ffmpeg still counts from the first frame
+            E._luma_write(f, {"t0": 0.0, "step": .25, "kind": "sdr", "path": "/x.mkv", "sigs": ["A"], "whole": True},
+                          array.array("H", [round(y * 100) for y in keys]).tobytes())
+            late = E.load_or_measure("/x.mkv", v, c, d, "A", measure_ok=False, start=3.0)
+            self.assertEqual(late[0], 3.0)
+            late2, looked = E.refine("/x.mkv", v, c, d, late, [(a + 3, b + 3, t) for a, b, t in cues], "sdr")
+            self.assertEqual(late2[2], luma2[2], "the same spots of the video were looked at")
+            self.assertEqual([r[3] for r in E.cue_levels([(a + 3, b + 3, t) for a, b, t in cues], *late2[:3], "sdr", c)],
+                             [r[3] for r in truth])
         finally:
             shutil.rmtree(d)
         self.assertEqual(E._merge([[5, 6], [1, 2], [2.5, 3]], 1.0), [[1, 3], [5, 6]])

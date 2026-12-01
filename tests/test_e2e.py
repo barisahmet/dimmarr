@@ -65,6 +65,46 @@ def extract(p, idx, ext="srt"):
         return f.read()
 
 
+def write_sup(path, sets):
+    """a tiny picture subtitle file (PGS). sets: [(seconds, shown, brightness of the text 16..235)] in file order;
+    a shown set draws an 8x4 block, the others clear the screen"""
+    import struct
+    out = bytearray()
+    def seg(t, kind, payload):
+        out.extend(b"PG" + struct.pack(">IIBH", round(t * 90000), 0, kind, len(payload)) + payload)
+    for n, (t, shown, y) in enumerate(sets):
+        obj = struct.pack(">HBBHH", 0, 0, 0, 100, 150) if shown else b""
+        seg(t, 0x16, struct.pack(">HHBHBBBB", 320, 180, 0x10, n, 0x80 if shown else 0, 0, 0, 1 if shown else 0) + obj)
+        seg(t, 0x17, struct.pack(">BBHHHH", 1, 0, 100, 150, 8, 4))
+        if shown:
+            seg(t, 0x14, bytes([0, 0, 0, 16, 128, 128, 0, 1, y, 128, 128, 255, 2, 16, 128, 128, 255]))   # clear, text, outline
+            rle = bytes([0, 0x88, 1, 0, 0]) * 4                                  # four lines of eight pixels of color 1
+            seg(t, 0x15, struct.pack(">HBB", 0, 0, 0xC0) + (len(rle) + 4).to_bytes(3, "big") + struct.pack(">HH", 8, 4) + rle)
+        seg(t, 0x80, b"")
+    with open(path, "wb") as f:
+        f.write(out)
+
+def packets(p, stream):
+    """[(time, size)] of one stream's packets, in the order they sit in the file"""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(stream), "-show_entries", "packet=pts_time,size",
+                        "-of", "csv=p=0", p], capture_output=True, text=True, check=True)
+    return [tuple(l.split(",")[:2]) for l in r.stdout.split()]
+
+
+def places(p, stream):
+    """[(time of a packet, time of the last picture packet before it in the file)]: where a track's packets sit"""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,pos", "-of", "csv=p=0", p],
+                       capture_output=True, text=True, check=True)
+    rows = sorted((int(pos), int(i), float(t)) for i, t, pos in (l.split(",")[:3] for l in r.stdout.split()) if t != "N/A")
+    out, last = [], 0.0
+    for _, i, t in rows:
+        if i == 0:
+            last = t
+        elif i == stream:
+            out.append((t, last))
+    return out
+
+
 class Engine(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(dir=TMP)
@@ -414,19 +454,110 @@ class Engine(unittest.TestCase):
 
     def test_23_measuring_in_parts_gives_the_same_timeline(self):
         v = self.video()
-        tmp = os.path.join(self.state, "tmp"); os.makedirs(tmp, exist_ok=True)
-        whole = E.measure(v, dict(self.cfg, decoders=1), tmp, 20.0)
+        whole = E.measure(v, dict(self.cfg, decoders=1), 20.0)
         keep = E.PART_MIN_SECONDS
         E.PART_MIN_SECONDS = 2
         try:
-            parts = E.measure(v, dict(self.cfg, decoders=3), tmp, 20.0)
+            parts = E.measure(v, dict(self.cfg, decoders=3), 20.0)
         finally:
             E.PART_MIN_SECONDS = keep
         self.assertEqual(len(parts[2]), len(whole[2]))
         self.assertEqual(len(whole[2]), 80, "20 seconds at 4 samples per second")
         self.assertLess(max(abs(a - b) for a, b in zip(parts[2], whole[2])), 1.0)
         self.assertLess(whole[2][8], 30); self.assertGreater(whole[2][60], 200)      # black, then white
-        self.assertEqual(os.listdir(tmp), [], "no measurement files left")
+
+    def test_27_picture_format_changes_in_the_middle(self):
+        # the last seconds of a film can have another size or color description (a tacked-on logo); ffmpeg then
+        # builds its filters again, which used to empty the measurement
+        a, b, both, v = (os.path.join(self.d, n) for n in ("a.ts", "b.ts", "both.ts", "changing.mkv"))
+        sh("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=white:s=320x180:r=25:d=16", "-c:v", "libx264",
+           "-pix_fmt", "yuv420p", "-f", "mpegts", a)
+        sh("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=25:d=4", "-c:v", "libx264",
+           "-pix_fmt", "yuv420p", "-output_ts_offset", "16", "-f", "mpegts", b)
+        with open(both, "wb") as f:
+            for part in (a, b):
+                with open(part, "rb") as g:
+                    f.write(g.read())
+        sh("ffmpeg", "-v", "error", "-i", both, "-c", "copy", v)
+        t0, step, ys = E.measure(v, dict(self.cfg, measureMode="full"), 20.0)
+        self.assertGreater(len(ys), 70, "both parts are there")
+        self.assertGreater(ys[8], 200); self.assertLess(ys[-2], 30)                 # white, then black
+
+    def test_28_video_with_subtitle_packets_out_of_order_is_not_rewritten(self):
+        # some discs deliver a picture subtitle ahead of its time and MKV files made from them keep that order;
+        # ffmpeg cannot copy such a track without moving the lines that follow the early one
+        sup, v = os.path.join(self.d, "pic.sup"), self.video()
+        write_sup(sup, [(0, False, 0), (1, True, 235), (3, False, 0), (12, True, 235), (4, True, 235), (5, False, 0),
+                        (6, True, 235), (7, False, 0), (14, False, 0), (15, True, 235), (16, False, 0)])   # 12 s sits early
+        sh("ffmpeg", "-v", "error", "-y", "-i", f"{SRC}/plain.mkv", "-i", sup, "-map", "0", "-map", "1", "-c", "copy",
+           *E.SUB_TIMES, "-metadata:s:s:0", "language=eng", v)
+        pic = subs(v)[0]["index"]
+        before = packets(v, pic)
+        self.assertEqual([float(t) for t, _ in before], [0, 1, 3, 12, 4, 5, 6, 7, 14, 15, 16], "the test video is as described")
+        plain = os.path.join(self.d, "plain-copy.mkv")
+        sh("ffmpeg", "-v", "error", "-i", v, "-map", "0", "-c", "copy", plain)
+        self.assertNotEqual(packets(plain, pic), before, "what ffmpeg does to it")
+        with self.assertRaises(E.CannotRewrite):
+            E._mux(["ffmpeg", "-v", "warning", "-nostdin", "-y", "-i", v, "-map", "0", "-c", "copy", plain])
+        sig = E.sig(v)
+        with self.assertLogs("dimmarr.engine", "WARNING"):
+            res = self.run_(v)                              # asked for a track inside the video
+        self.assertFalse(res.remuxed)
+        self.assertEqual(E.sig(v), sig, "the video is left alone")
+        out = os.path.splitext(v)[0] + ".tr.dimmed.srt"
+        self.assertIn("Karanlıkta", rd(out), "the dimmed subtitle is a file next to it instead")
+        self.assertEqual(res.events[0][2]["output"], "external")
+        self.assertEqual([f for f in os.listdir(self.lib) if f.startswith(".")], [], "no temp files left")
+        with self.assertNoLogs("dimmarr.engine", "WARNING"):   # remembered: no second try at writing the video
+            with self.assertRaises(E.Skip):
+                self.run_(v)
+            wr(os.path.splitext(v)[0] + ".tr.srt", TR.replace("Son", "Sonuncu"))
+            self.assertFalse(self.run_(v).remuxed)
+        self.assertIn("Sonuncu", rd(out))
+        # taking a track out of such a video keeps the times (what a dimmed copy is made from)
+        x = os.path.join(self.d, "x.sup")
+        sh("ffmpeg", "-v", "error", "-y", "-i", v, "-map", f"0:{pic}", "-c", "copy", *E.SUB_TIMES, x)
+        times = [float(t) for t, _ in packets(x, 0)]        # (in a .sup file every part of a picture is a packet)
+        self.assertEqual([t for n, t in enumerate(times) if n == 0 or t != times[n - 1]], [float(t) for t, _ in before])
+
+    def test_29_video_that_does_not_start_at_zero(self):
+        v = self.video(tr=False)
+        sh("ffmpeg", "-v", "error", "-y", "-i", f"{SRC}/plain.mkv", "-c", "copy", "-output_ts_offset", "3", v)
+        self.assertEqual(float(packets(v, 0)[0][0]), 3.0, "the test video is as described")
+        # in the file's own time the picture is black until 13 s (counted from its first frame: until 10 s)
+        wr(os.path.splitext(v)[0] + ".tr.srt", srt([("00:00:04,000", "00:00:05,000", "bir"), ("00:00:06,000", "00:00:07,000", "iki"),
+                                                    ("00:00:08,000", "00:00:09,000", "üç"), ("00:00:10,500", "00:00:12,500", "hâlâ karanlık"),
+                                                    ("00:00:15,000", "00:00:16,000", "aydınlık")]))
+        self.run_(v)
+        track = subs(v)[0]["index"]
+        self.assertEqual((float(packets(v, 0)[0][0]), float(packets(v, track)[0][0])), (3.0, 4.0),
+                         "picture and subtitle both stay where they were")
+        out = os.path.join(self.d, "dimmed.srt")
+        sh("ffmpeg", "-v", "error", "-y", "-i", v, "-map", f"0:{track}", "-c", "copy", *E.SUB_TIMES, out)
+        self.assertIn('00:00:10,500 --> 00:00:12,500\n<font color="#484848"><b>hâlâ karanlık</b></font>', rd(out),
+                      "colored for the scene it is shown over")
+        self.assertIn("\n<b>aydınlık</b>", rd(out))
+        v2 = self.video(name="Show - S01E02.mkv", tr=False)         # the same with the original inside the video
+        sh("ffmpeg", "-v", "error", "-y", "-i", f"{SRC}/emb_es.mkv", "-map", "0", "-c", "copy", "-output_ts_offset", "3", v2)
+        self.cfg["originalHandling"] = "keep"
+        E.process(v2, self.cfg, self.db, self.state, job_langs=["es"], style_fp="fp")
+        a, b = subs(v2)
+        self.assertEqual([t for t, _ in packets(v2, b["index"])], [t for t, _ in packets(v2, a["index"])],
+                         "the dimmed track has the times of the track it was made from")
+
+    def test_36_tracks_keep_their_place_in_the_file(self):
+        # a player reads a file front to back: a line stored far behind its moment is shown late or not at all
+        v = self.video("emb_es.mkv")
+        es = subs(v)[0]["index"]
+        before = places(v, es)
+        self.assertEqual([t for t, _ in before], [1, 4, 6, 12, 15])
+        self.assertTrue(self.run_(v).remuxed)
+        for (t, near), (t0, near0) in zip(places(v, es), before, strict=True):
+            self.assertEqual(t, t0)
+            self.assertLess(abs(near - near0), 0.5, f"the line at {t} s moved in the file")
+        new = [x["index"] for x in subs(v) if tg(x).get("dimmarr")][0]
+        for t, near in places(v, new):
+            self.assertLess(abs(near - t), 1.5, f"the dimmed line at {t} s is not stored near its moment")
 
     def test_24_embedded_track_is_only_read_when_there_is_work(self):
         v = self.video("emb_es.mkv", tr=False)

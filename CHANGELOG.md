@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.1
+
+Fixes for wrong results; worth updating for.
+
+- **A film could come out dimmed to the darkest color from start to end.** When the picture format changes in
+  the middle of a video (often for the last seconds: another size or color description), the brightness
+  measurement lost everything before the change. Hardware decoding then reported nothing and the slow software
+  measurement took over, so such a film also took many times longer. Measurements now survive the change, and a
+  measurement that covers only a fraction of the video is refused instead of used. A stored measurement of the
+  broken kind is noticed and redone the next time the file is processed: use **Process** on a film that came
+  out all dark.
+- **Rewriting an MKV could damage the timing of other subtitle tracks in it.** A few videos made from discs hold
+  some picture subtitles (PGS) ahead of their time. When Dimmarr wrote such a video again (embedded track,
+  replacing a track inside the video, or undoing those), ffmpeg moved the lines that follow an early one, and
+  they flashed by or disappeared. Text subtitles and the dimmed track were not affected. Dimmarr now notices
+  when ffmpeg cannot copy a subtitle track exactly, leaves that video as it is and writes the dimmed subtitle
+  as a file next to it instead. Tracks that were damaged before this version cannot be repaired from the file;
+  get the video again if you need them.
+- In an MKV whose picture does not start at time zero, an added subtitle track was late by that offset and the
+  lines were colored for the scene that much earlier (usually a fraction of a second). Times are now kept as
+  they are everywhere.
+
 ## 0.2.0
 
 - **Jellyfin and Emby** connections: they are told about changed files, bulk work waits while they are busy, and

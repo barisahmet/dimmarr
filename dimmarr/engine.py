@@ -248,7 +248,7 @@ def quick_measuring(cfg, v=None):
     """does the measurement start from key frames only?"""
     return measure_how(cfg, v) != "full"
 
-def _verify_hw(mode, path, cfg, tmpdir, duration, v):
+def _verify_hw(mode, path, cfg, duration, v):
     """the first time a hardware decoder meets a kind of video, a few seconds are measured with it and with
     software decoding. Drivers differ, and a decoder that quietly returns other brightness values (a wrong
     pixel format, a tone-mapped picture) would color every subtitle wrongly."""
@@ -256,10 +256,10 @@ def _verify_hw(mode, path, cfg, tmpdir, duration, v):
     if key in HW_CHECKED or duration < 120 or not path.lower().endswith(SEEKABLE):
         return HW_CHECKED.get(key, True)
     part = [(math.floor(duration * 0.3), 8.0)]
-    hw, _ = _measure_parts(mode, path, cfg, tmpdir, part, skip=None)
+    hw, _ = _measure_parts(mode, path, cfg, part, skip=None)
     if hw is None:
         return True                    # it cannot decode this file at all: the normal fallback deals with that
-    sw, _ = _measure_parts("cpu", path, cfg, tmpdir, part, skip=None)
+    sw, _ = _measure_parts("cpu", path, cfg, part, skip=None)
     if not sw:
         return True                    # nothing to compare with
     a, b = dict(hw), dict(sw)
@@ -276,15 +276,18 @@ def _verify_hw(mode, path, cfg, tmpdir, duration, v):
 def _cpu_threads():
     return max(1, min(4, (os.cpu_count() or 2) // 2))      # leave half of a small machine to everything else
 
-def _measure_cmd(mode, path, cfg, out, start=None, length=None, skip="noref"):
-    """ffmpeg command that writes the average brightness of sampleFps frames per second to out.
+def _measure_cmd(mode, path, cfg, start=None, length=None, skip="noref"):
+    """ffmpeg command that prints the average brightness of sampleFps frames per second. The numbers go to
+    standard output, never to a file: when the picture format changes in the middle of a video (another
+    resolution or color description for the last seconds, say), ffmpeg builds its filters again, and a file
+    would be started again from nothing, leaving only what came after the change.
     skip: which frames the decoder leaves out.
       noref  frames no other frame is built from: about half the work for most videos, and the frame next to a
              skipped one is just as good for an average
       nokey  everything but key frames (quick measuring)
       None   nothing"""
     fps, width = int(cfg["sampleFps"]), int(cfg["sampleWidth"])
-    tail = f"signalstats,metadata=print:key=lavfi.signalstats.YAVG:file={out}"
+    tail = "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-"
     cmd = ["ffmpeg", "-v", "error", "-nostdin"] + (["-skip_frame", skip] if skip else [])
     if mode == "nvidia":
         cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
@@ -299,41 +302,31 @@ def _measure_cmd(mode, path, cfg, out, start=None, length=None, skip="noref"):
         cmd += ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"]
     return cmd + ["-i", path, "-map", "0:v:0", "-vf", vf + tail, "-f", "null", "-"]
 
-def _read_samples(out, offset=0.0):
+def _read_samples(text, offset=0.0):
     """[(seconds, average luma)] from ffmpeg's metadata=print output"""
     t, samples = None, []
-    with open(out) as f:
-        for line in f:
-            m = re.search(r"pts_time:([\d.]+)", line)
-            if m:
-                t = float(m.group(1)); continue
-            m = re.search(r"YAVG=([\d.]+)", line)
-            if m and t is not None:
-                samples.append((offset + t, float(m.group(1))))
+    for line in text.splitlines():
+        m = re.search(r"pts_time:([\d.]+)", line)
+        if m:
+            t = float(m.group(1)); continue
+        m = re.search(r"YAVG=([\d.]+)", line)
+        if m and t is not None:
+            samples.append((offset + t, float(m.group(1))))
     return samples
 
-def _measure_parts(mode, path, cfg, tmpdir, parts, skip="noref"):
+def _measure_parts(mode, path, cfg, parts, skip="noref"):
     """run one ffmpeg per part at the same time; returns (samples, None) or (None, error)"""
     prefix = LOW_PRIO if getattr(_tl, "low", False) else []      # threads below do not inherit the thread-local
-    tid = threading.get_ident()
     results = [None] * len(parts)
     def one(i):
         start, length = parts[i]
-        out = os.path.join(tmpdir, f"yavg-{tid}-{i}.txt")
         try:
-            if os.path.exists(out):
-                os.remove(out)
-            r = subprocess.run(prefix + _measure_cmd(mode, path, cfg, out, start, length, skip), capture_output=True,
+            r = subprocess.run(prefix + _measure_cmd(mode, path, cfg, start, length, skip), capture_output=True,
                                text=True, timeout=6 * 3600)
-            if r.returncode or not os.path.exists(out) or not os.path.getsize(out):
-                results[i] = r.stderr.strip()[-300:] or "no output"
-            else:
-                results[i] = _read_samples(out, start or 0.0)
+            samples = [] if r.returncode else _read_samples(r.stdout, start or 0.0)
+            results[i] = samples or r.stderr.strip()[-300:] or "no output"
         except Exception as e:
             results[i] = f"{type(e).__name__}: {e}"
-        finally:
-            if os.path.exists(out):
-                os.remove(out)
     threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(len(parts))]
     for t in threads: t.start()
     for t in threads: t.join()
@@ -342,8 +335,9 @@ def _measure_parts(mode, path, cfg, tmpdir, parts, skip="noref"):
         return None, err
     return [x for r in results for x in r], None
 
-def measure(path, cfg, tmpdir, duration=0.0, v=None, how=None):
-    """brightness timeline of a video: (t0, step, [average luma per sample]).
+def measure(path, cfg, duration=0.0, v=None, how=None, start=0.0):
+    """brightness timeline of a video: (t0, step, [average luma per sample]). start: the time the video itself
+    begins at (ffmpeg counts from there; subtitles count in the video's own times, so the timeline begins at it).
     With a hardware decoder, long videos are measured in several parts at once (Parallel Decoders): a GPU
     decodes one stream only so fast, but several at the same time."""
     step = 1.0 / int(cfg["sampleFps"])
@@ -356,29 +350,37 @@ def measure(path, cfg, tmpdir, duration=0.0, v=None, how=None):
         n_parts = min(n_parts, int(duration // PART_MIN_SECONDS))
         size = math.ceil(duration / n_parts / step) * step          # parts start on the sample grid
         parts = [(i * size, size) for i in range(n_parts)]
-    modes = [m for m in measure_modes(cfg, v) if m == "cpu" or _verify_hw(m, path, cfg, tmpdir, duration, v)]
+    modes = [m for m in measure_modes(cfg, v) if m == "cpu" or _verify_hw(m, path, cfg, duration, v)]
     samples = err = None
     for i, m in enumerate(modes):
         pt = whole if m == "cpu" else parts            # the CPU is already busy with one
-        samples, err = _measure_parts(m, path, cfg, tmpdir, pt, skip)
+        samples, err = _measure_parts(m, path, cfg, pt, skip)
         if samples is None and pt is not whole:         # e.g. not enough GPU memory for several at once
-            samples, err = _measure_parts(m, path, cfg, tmpdir, whole, skip)
+            samples, err = _measure_parts(m, path, cfg, whole, skip)
         if samples is not None:
             break
         if i < len(modes) - 1:
             GPU_STATE["fallbacks"] += 1
             GPU_STATE["last_fallback"] = {"path": path, "mode": m, "error": err, "ts": time.time()}
             log.warning("measure: %s decoding failed, trying %s: %s", m, modes[i + 1], (err or "")[-200:])
-    if samples is None or (not quick and len(samples) < 0.9 * duration / step):
+    def partial(got):
+        """most of the video is missing: the holes filled in below are for a damaged spot, the time between two
+        key frames or a picture that ends before the sound does, not for most of a film"""
+        return duration and (min(t for t, _ in got) > max(60, 0.1 * duration) or
+                             max(t for t, _ in got) < 0.5 * duration - 60)
+    if samples is None or (not quick and len(samples) < 0.9 * duration / step) or partial(samples):
         # nothing, or far fewer samples than the video is long (a file that seeks badly, a codec that skipped too
-        # much): once more the plain way, in one piece and with every frame
+        # much, a video with next to no key frames): once more the plain way, in one piece and with every frame
         log.debug("measure: %s samples for %.0f s, measuring again without shortcuts", len(samples or []), duration)
-        plain, err2 = _measure_parts(m, path, cfg, tmpdir, whole, skip=None)
+        plain, err2 = _measure_parts(m, path, cfg, whole, skip=None)
         if plain is not None and len(plain) > len(samples or []):
             samples = plain
         err = err or err2
     if not samples:
         raise RuntimeError("brightness measurement failed: " + (err or "no brightness samples")[-200:])
+    if partial(samples):               # no dimmed subtitle is better than one colored from a few seconds
+        raise RuntimeError("brightness measurement failed: it only covers %.0f to %.0f s of %.0f s" %
+                           (min(t for t, _ in samples), max(t for t, _ in samples), duration))
     GPU_STATE["mode"] = m
     # every sample goes to its place on the time grid; holes (a damaged spot, a late start) take the value before
     ys = [None] * (max(round(t / step) for t, _ in samples) + 1)
@@ -390,7 +392,7 @@ def measure(path, cfg, tmpdir, duration=0.0, v=None, how=None):
             ys[i] = last
         else:
             last = y
-    return 0.0, step, ys
+    return start, step, ys
 
 def _luma_variant(v, cfg, how=None):
     """what a measurement depends on besides the file: the picture format and how it was measured"""
@@ -434,9 +436,14 @@ def _luma_write(f, h, body):
     spit(tmp, zlib.compress(json.dumps(h).encode() + b"\n" + body), "wb")
     os.replace(tmp, f)
 
-def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0):
+def video_start(info):
+    """the time a video's own clock starts at (not always zero); subtitle times are on that clock"""
+    return float(info["format"].get("start_time") or 0)
+
+def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0, start=0.0):
     """brightness timeline; the cache is only used for the exact file it was measured on (or Dimmarr's remuxes of
-    it), so a replaced video (an upgrade with the same resolution) is measured again"""
+    it), so a replaced video (an upgrade with the same resolution) is measured again. start: video_start(); the
+    stored samples count from the first frame, whatever time that frame carries."""
     how = measure_how(cfg, v)          # once: another worker may find a hardware decoder untrustworthy meanwhile
     f = _luma_file(path, v, cfg, state_dir, how)
     link = _luma_link(v, cfg, state_dir, vsig, how) if vsig else None
@@ -453,18 +460,23 @@ def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0
             pass                       # gone meanwhile (another worker took it) or unreadable: measure
     if os.path.exists(f):
         h, body = _luma_read(f)
-        if vsig in h.get("sigs", []):
-            ys = array.array("H"); ys.frombytes(body)
-            return h["t0"], h["step"], [y / 100 for y in ys], True
-        log.info("  video was replaced since it was measured, measuring again")
+        ys = array.array("H"); ys.frombytes(body)
+        if vsig not in h.get("sigs", []):
+            log.info("  video was replaced since it was measured, measuring again")
+        elif not h.get("whole") and len(ys) >= 40 and len(set(ys[:len(ys) // 10])) == 1:
+            # versions before 0.2.1 could lose everything before a change of picture format and fill the hole
+            # with one value: a measurement that starts like that is not kept
+            log.info("  the stored measurement is missing the start of the video, measuring again")
+        else:
+            return start, h["step"], [y / 100 for y in ys], True
     if not measure_ok:
         return None
     t = time.time()
-    s0, step, ys = measure(path, cfg, os.path.join(state_dir, "tmp"), duration, v, how)
+    s0, step, ys = measure(path, cfg, duration, v, how, start)
     a = array.array("H", [min(65535, round(y * 100)) for y in ys])
     ys = [y / 100 for y in a]          # exactly what the cache returns -> same colors next time
     _luma_write(f, {"t0": s0, "step": step, "kind": luma_kind(v), "path": path, "sigs": [vsig],
-                    "fp": _fingerprint(path)}, a.tobytes())
+                    "fp": _fingerprint(path), "whole": True}, a.tobytes())
     if link:
         spit(link, os.path.basename(f)[:-4])
     log.info("  measured %d samples in %.0fs", len(ys), time.time() - t)
@@ -533,8 +545,7 @@ def refine(video, v, cfg, state_dir, luma, cues, kind, duration=0.0):
     h, _ = _luma_read(f)
     done = h.get("refined", [])
     ys = list(ys)
-    tmpdir = os.path.join(state_dir, "tmp")
-    modes = [m for m in measure_modes(cfg, v) if m == "cpu" or _verify_hw(m, video, cfg, tmpdir, duration, v)]
+    modes = [m for m in measure_modes(cfg, v) if m == "cpu" or _verify_hw(m, video, cfg, duration, v)]
     at_once = max(1, int(cfg.get("decoders", 1))) if modes[0] != "cpu" else 1
     decoded = 0.0
     for _ in range(20):                 # real samples can show a jump the key frames hid: look again until
@@ -545,17 +556,17 @@ def refine(video, v, cfg, state_dir, luma, cues, kind, duration=0.0):
         ok = []
         for i in range(0, len(todo), at_once):
             chunk = todo[i:i + at_once]
-            parts = [(a, b - a) for a, b in chunk]
+            parts = [(max(0.0, a - t0), b - a) for a, b in chunk]       # ffmpeg counts from the video's start
             samples = None
             for m in modes:
-                samples, err = _measure_parts(m, video, cfg, tmpdir, parts)
+                samples, err = _measure_parts(m, video, cfg, parts)
                 if samples is not None:
                     break
             if samples is None:
                 log.debug("  closer look failed at %.0f s: %s", chunk[0][0], (err or "")[-150:])
                 continue
             for t, y in samples:
-                k = round((t - t0) / step)
+                k = round(t / step)
                 if 0 <= k < len(ys):
                     ys[k] = min(65535, round(y * 100)) / 100
             ok += chunk
@@ -917,7 +928,7 @@ def _extract_track(video, x, lang, tmpdir, temp_files):
     f = os.path.join(tmpdir, f"orig-{threading.get_ident()}-{lang}{'.ass' if is_ass else '.srt'}")
     temp_files.append(f)
     r = run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", video, "-map", f"0:{x['index']}",
-             "-c:s", "copy" if is_ass else "srt", f], timeout=3600)
+             "-c:s", "copy" if is_ass else "srt"] + SUB_TIMES + [f], timeout=3600)
     if r.returncode or not os.path.exists(f) or not os.path.getsize(f):
         raise RuntimeError(f"[{lang}] could not read embedded subtitle: " + r.stderr.strip()[-200:])
     return f
@@ -930,19 +941,60 @@ def _write_beside(target, text, st, mode, temp_files):
     _own(tmp, st, mode)
     return tmp
 
-MUX_ARGS = ["-c", "copy", "-copy_unknown", "-map_metadata", "0", "-map_chapters", "0", "-max_muxing_queue_size", "9999"]
+# -copyts: every input keeps its own times. Without it ffmpeg moves each input to start at zero, and a subtitle
+# added to a video that starts later than zero would be that much late.
+MUX_ARGS = ["-c", "copy", "-copy_unknown", "-map_metadata", "0", "-map_chapters", "0", "-max_muxing_queue_size", "9999",
+            "-copyts"]
+
+# Subtitle packets do not always sit in a video in the order they are shown: some discs deliver a picture
+# subtitle ahead of its time, and MKV files made from them keep that order. ffmpeg insists on a decode time that
+# never goes back and moves such packets to the time of the one before; the line then flashes by, or two lines
+# are lost. When a single track is taken out of a video this is avoided by giving every packet a decode time
+# ten minutes behind the latest display time seen (never going back, never after its own display time, which is
+# the one that gets written). That filter holds every packet back until the next one of its track arrives, so
+# it must not be used when a whole video is written: the packets would end up far from their place in the file.
+SUB_TIMES = ["-copyts", "-bsf:s", r"setts=dts=max(PREV_OUTDTS\,min(PTS\,max(st(0\,max(ld(0)\,PTS))-600/TB\,0)))"]
+
+class CannotRewrite(RuntimeError):
+    """ffmpeg cannot write this video again without changing the timing of a subtitle track in it"""
+
+def _mux(cmd):
+    """write a video again with ffmpeg (cmd ends with the output file); anything but an exact copy of the
+    subtitle timing is a failure"""
+    r = run(cmd, timeout=6 * 3600)
+    if r.returncode:
+        raise RuntimeError("remux failed: " + r.stderr.strip()[-300:])
+    # "[sost#0:7/copy @ ...] Non-monotonic DTS; previous: ..., changing to ..." (older versions: "... in output
+    # stream 0:7"), also "Invalid DTS: ... replacing by guess". Video and sound with such spots are left to ffmpeg.
+    moved = [l for l in r.stderr.splitlines() if "Non-monotonic DTS" in l or "Invalid DTS" in l]
+    if moved:
+        subs = {s["index"] for s in probe(cmd[-1])["streams"] if s.get("codec_type") == "subtitle"}
+        for l in moved:
+            m = re.search(r"(?:ost#|output stream )\d+:(\d+)", l)
+            if not m or int(m.group(1)) in subs:
+                raise CannotRewrite("a subtitle track of this video is not stored in the order it is shown, and "
+                                    "ffmpeg cannot copy it without changing its timing (" + l.strip()[-110:] + ")")
 
 def _sub_input(path, fmt):
     """ffmpeg input arguments for a subtitle file Dimmarr wrote (always UTF-8)"""
     return (["-sub_charenc", "UTF-8", "-f", "srt"] if fmt == "srt" else []) + ["-i", path]
 
-def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=lambda p: False, style_fp="",
-            output=None, settle=True):
+def process(video, cfg, db, state_dir, **kw):
     """returns Result; raises Skip (nothing to do / not now) or RuntimeError (failed, library untouched).
+    job_langs: only these languages; force: also what looks up to date; style_fp: the style settings' fingerprint
     output: embedded / external / overwrite for languages without a dimmed subtitle yet (default: outputMode);
     a language that already has one is updated in the form it has, so there are never two.
     settle: wait while the video changed a moment ago (found by a scan: it may still be copying). Not for files
     Sonarr/Radarr/Bazarr announced or the user started: those are complete."""
+    try:
+        return _process(video, cfg, db, state_dir, **kw)
+    except CannotRewrite as e:
+        # noted for this file by _process: from now on it is treated like a video that cannot hold a new track
+        log.warning("  %s. The video is left as it is; dimmed subtitles are written next to it.", e)
+        return _process(video, cfg, db, state_dir, **kw)
+
+def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=lambda p: False, style_fp="",
+             output=None, settle=True):
     res = Result()
     if not os.path.exists(video):
         raise Skip("file not found")
@@ -960,13 +1012,17 @@ def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=l
     v = video_stream(info)
     kind = luma_kind(v)
     avail = available(video, info, cfg)
-    finfo = {"video": video_label(v), "duration": float(info["format"].get("duration") or 0),
-             "ownSig": own_sig if own_sig == vsig0 else None, "embLangs": emb_langs(info, cfg)}
     is_mkv = video.lower().endswith(".mkv")
+    # can a track be added or replaced? Not in an MKV that ffmpeg could not copy exactly the last time (see _mux)
+    no_rewrite = ((known or {}).get("info") or {}).get("noRewrite") == vsig0
+    rewritable = is_mkv and not no_rewrite
+    finfo = {"video": video_label(v), "duration": float(info["format"].get("duration") or 0),
+             "ownSig": own_sig if own_sig == vsig0 else None, "embLangs": emb_langs(info, cfg),
+             "noRewrite": vsig0 if no_rewrite else None}
     req_mode = output or cfg["outputMode"]
     if req_mode not in OUTPUTS:
         raise RuntimeError(f"unknown output {req_mode!r}")
-    if req_mode == "embedded" and not is_mkv:
+    if req_mode == "embedded" and not rewritable:
         req_mode = "external"
     emb = embedded(info, cfg)
     ours_by_lang = _ours_by_lang(emb)
@@ -1001,7 +1057,8 @@ def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=l
         _tl.low = low
         tm = time.time()
         try:
-            measuring["luma"] = load_or_measure(video, v, cfg, state_dir, vsig0, duration=finfo["duration"])
+            measuring["luma"] = load_or_measure(video, v, cfg, state_dir, vsig0, duration=finfo["duration"],
+                                                start=video_start(info))
         except BaseException as e:
             measuring["error"] = e
         measuring["seconds"] = round(time.time() - tm, 1)
@@ -1035,7 +1092,7 @@ def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=l
                     src_file = None            # read out of the video below, only if this language needs work
                     ssig, desc = f"emb:{vsig0}", f"embedded #{x['index']}"
                     emb_index = x["index"]
-                if is_mkv and ours_by_lang.get(lang):
+                if rewritable and ours_by_lang.get(lang):
                     mode = "embedded"
                 elif os.path.exists(ext_out_path(video, lang, ext_cfg)):
                     mode = "external"
@@ -1046,12 +1103,12 @@ def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=l
                 if mode == "overwrite":
                     if kind_src == "ext":
                         ow = {"kind": "ext", "orig": x["path"]}
-                    elif is_mkv and cfg.get("overwriteEmbedded") == "replace":
+                    elif rewritable and cfg.get("overwriteEmbedded") == "replace":
                         ow = {"kind": "emb", "meta": {"title": x["title"], "default": x["default"],
                                                       "forced": x["forced"], "hi": x["hi"],
                                                       "format": "ass" if is_ass else "srt"}}
                     else:
-                        mode = "external"          # video left untouched (setting), or an MP4 (cannot be replaced)
+                        mode = "external"          # video left untouched (setting), or it cannot be written again
                 if kind_src == "emb" and mode == "embedded" and cfg["originalHandling"] == "extract":
                     extract_to = (f"{os.path.splitext(video)[0]}.{lang}{'.sdh' if x['hi'] else ''}"
                                   f"{'.forced' if x['forced'] else ''}{'.ass' if is_ass else '.srt'}")
@@ -1128,7 +1185,15 @@ def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=l
                     db.put_backup(video, pl["lang"], "emb", None, pl["new_backup"], o["meta"], None)
         emb_plan = [pl for pl in plan if pl["mode"] == "embedded" or (pl["ow"] or {}).get("kind") == "emb"]
         if emb_plan:
-            out_sig = _remux(video, info, emb, emb_plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_files)
+            try:
+                out_sig = _remux(video, info, emb, emb_plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_files)
+            except Exception as e:
+                for pl in plan:            # backups of files that are not going to be replaced after all
+                    if pl.get("new_backup") and pl["ow"]["kind"] == "ext":
+                        os.remove(pl["new_backup"])
+                if isinstance(e, CannotRewrite):
+                    db.put_file(video, vsig0, dict(finfo, noRewrite=vsig0), sorted(set(avail) | set(bks)))
+                raise
             res.remuxed = True
             vsize = int(out_sig.split(":")[0])
             for b in db.backups(video).values():
@@ -1236,7 +1301,7 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
                 last_end = max([last_end] + [e for _, e, _ in cues])
             out = tmp_beside(video, ".dimmarr.tmp.mkv")
             temp_files.append(out)
-            cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", video] + inputs + maps + MUX_ARGS
+            cmd = ["ffmpeg", "-v", "warning", "-nostdin", "-y", "-i", video] + inputs + maps + MUX_ARGS
             first_new = sum(1 for x in emb if x["index"] not in drop)
             for k, b in enumerate(adds):
                 oi, meta = first_new + k, b["meta"] or {}
@@ -1245,9 +1310,7 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
                 flags = [f for f in ("default", "forced") if meta.get(f)] + (["hearing_impaired"] if meta.get("hi") else [])
                 cmd += [f"-disposition:s:{oi}", "+".join(flags) or "0"]
             cmd.append(out)
-            r = run(cmd, timeout=6 * 3600)
-            if r.returncode:
-                raise RuntimeError("remux failed: " + r.stderr.strip()[-300:])
+            _mux(cmd)
             verify(info, probe(out), len(drop), len(adds), last_end)
             if sig(video) != vsig0:
                 raise RuntimeError("video changed during processing")
@@ -1405,7 +1468,7 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
         maps += ["-map", str(n)]
     out = tmp_beside(video, ".dimmarr.tmp.mkv")
     temp_files.append(out)
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", video] + inputs + maps + MUX_ARGS
+    cmd = ["ffmpeg", "-v", "warning", "-nostdin", "-y", "-i", video] + inputs + maps + MUX_ARGS
     # subtitle output order: kept tracks (input order), then new ones (plan order)
     out_subs = [("old", x) for x in subs] + [("new", pl) for pl in plan]
     dimmed_langs = {x["lang"] for x in subs if x["ours"]} | langs_new
@@ -1439,9 +1502,7 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
                 cmd += [f"-disposition:s:{oi}", "-default"]     # other flags (forced, SDH) stay
     cmd.append(out)
     t = time.time()
-    r = run(cmd, timeout=6 * 3600)
-    if r.returncode:
-        raise RuntimeError("remux failed: " + r.stderr.strip()[-300:])
+    _mux(cmd)
     last_end = max(pl["stats"]["last_end"] for pl in plan)
     verify(info, probe(out), len(drop), len(plan), last_end)
     if sig(video) != vsig0:
@@ -1490,7 +1551,7 @@ def preview(video, lang, cfg, db, state_dir):
         bk = None
     if lang not in avail and not bk:
         raise Skip("no subtitle in that language")
-    luma = load_or_measure(video, v, cfg, state_dir, sig(video), measure_ok=False)
+    luma = load_or_measure(video, v, cfg, state_dir, sig(video), measure_ok=False, start=video_start(info))
     if not luma:
         raise Skip("not measured yet - process the file first")
     t0, step, ys, _ = luma
@@ -1501,8 +1562,8 @@ def preview(video, lang, cfg, db, state_dir):
         cues = load_cues(x["path"], cfg, tmpdir, lang)
     else:
         f = os.path.join(tmpdir, f"prev-{threading.get_ident()}.srt")
-        r = run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", video, "-map", f"0:{x['index']}", "-c:s", "srt", f],
-                timeout=600)
+        r = run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", video, "-map", f"0:{x['index']}", "-c:s", "srt"] +
+                SUB_TIMES + [f], timeout=600)
         if r.returncode:
             raise RuntimeError(r.stderr.strip()[-200:])
         cues = parse_srt(read_text(f, cfg["encodings"], lang)); os.remove(f)
