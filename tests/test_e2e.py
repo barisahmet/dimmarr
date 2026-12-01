@@ -523,14 +523,15 @@ class Engine(unittest.TestCase):
     def test_29_video_that_does_not_start_at_zero(self):
         v = self.video(tr=False)
         sh("ffmpeg", "-v", "error", "-y", "-i", f"{SRC}/plain.mkv", "-c", "copy", "-output_ts_offset", "3", v)
-        self.assertEqual(float(packets(v, 0)[0][0]), 3.0, "the test video is as described")
+        first = float(packets(v, 0)[0][0])                  # 3 s, give or take what the ffmpeg at hand adds for the sound
+        self.assertAlmostEqual(first, 3.0, delta=0.1, msg="the test video is as described")
         # in the file's own time the picture is black until 13 s (counted from its first frame: until 10 s)
         wr(os.path.splitext(v)[0] + ".tr.srt", srt([("00:00:04,000", "00:00:05,000", "bir"), ("00:00:06,000", "00:00:07,000", "iki"),
                                                     ("00:00:08,000", "00:00:09,000", "üç"), ("00:00:10,500", "00:00:12,500", "hâlâ karanlık"),
                                                     ("00:00:15,000", "00:00:16,000", "aydınlık")]))
         self.run_(v)
         track = subs(v)[0]["index"]
-        self.assertEqual((float(packets(v, 0)[0][0]), float(packets(v, track)[0][0])), (3.0, 4.0),
+        self.assertEqual((float(packets(v, 0)[0][0]), float(packets(v, track)[0][0])), (first, 4.0),
                          "picture and subtitle both stay where they were")
         out = os.path.join(self.d, "dimmed.srt")
         sh("ffmpeg", "-v", "error", "-y", "-i", v, "-map", f"0:{track}", "-c", "copy", *E.SUB_TIMES, out)
