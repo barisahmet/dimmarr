@@ -386,10 +386,19 @@ class App:
             fp = self.cfg.style_fingerprint()
             p = self.plex()
             prev_lang = None
+            others = {}                    # name -> (token, the subtitle language that account had selected)
             output = self.output_for(job)
             if p and self.cfg.conn("plex")["select"] != "never":
                 try:
                     prev_lang = p.selected_language(path)
+                    if self.cfg.conn("plex").get("allUsers"):
+                        for name, tok in p.user_tokens().items():
+                            try:
+                                lang = p.selected_language(path, tok)
+                            except Exception:
+                                continue           # an account that cannot see this library
+                            if lang:
+                                others[name] = (tok, lang)
                 except Exception as e:
                     plog.debug("selection lookup: %s", e)
             t0 = time.time()
@@ -438,10 +447,11 @@ class App:
                 elif event == "undone":
                     qlog.info("Undone %s (%s): %s", L.name(lang), detail.get("what"), path)
             if res.select and p:
-                threading.Thread(target=self._plex_after, args=(path, res.targets, prev_lang, cfg), daemon=True).start()
+                threading.Thread(target=self._plex_after, args=(path, res.targets, prev_lang, cfg, others),
+                                 daemon=True).start()
             return res.remuxed
 
-    def _plex_after(self, path, targets, prev_lang, cfg):
+    def _plex_after(self, path, targets, prev_lang, cfg, others=None):
         p = self.plex()
         pc = self.cfg.conn("plex")
         try:
@@ -450,13 +460,21 @@ class App:
                 plog.debug("Refresh requested: %s", path)
             if pc["select"] == "never":
                 return
-            if pc["select"] == "same_language" and not prev_lang:
-                return
-            got = p.select_dimmed(path, targets, pc["select"], prev_lang, cfg["preferredLanguages"])
-            if got:
-                plog.info("Selected the dimmed %s subtitle: %s", L.name(got), path)
-            else:
-                plog.debug("Selection unchanged: %s", path)
+            if pc["select"] != "same_language" or prev_lang:
+                got = p.select_dimmed(path, targets, pc["select"], prev_lang, cfg["preferredLanguages"])
+                if got:
+                    plog.info("Selected the dimmed %s subtitle: %s", L.name(got), path)
+                else:
+                    plog.debug("Selection unchanged: %s", path)
+            # the people the server is shared with: only the language they had selected, never subtitles "on"
+            for name, (tok, lang) in (others or {}).items():
+                if lang not in targets:
+                    continue
+                try:
+                    if p.select_dimmed(path, {lang: targets[lang]}, "same_language", lang, [], attempts=3, token=tok):
+                        plog.info("Selected the dimmed %s subtitle for %s: %s", L.name(lang), name, path)
+                except Exception as e:
+                    plog.debug("selection for %s: %s", name, friendly(e))
         except Exception as e:
             plog.warning("After processing %s: %s", path, friendly(e))
 

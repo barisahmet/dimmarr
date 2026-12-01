@@ -269,11 +269,27 @@ class Plex:
         self.c = conf
         self.base = conf["url"].rstrip("/")
         self._sections = (0, [])
+        self._users = (0, {})
 
-    def req(self, method, endpoint, **params):
-        b = http(method, f"{self.base}{endpoint}", {"X-Plex-Token": self.c["token"], "Accept": "application/xml"},
+    def req(self, method, endpoint, token=None, **params):
+        b = http(method, f"{self.base}{endpoint}", {"X-Plex-Token": token or self.c["token"], "Accept": "application/xml"},
                  params, raw=True, verify=self.c.get("verifySsl", True))
         return ElementTree.fromstring(b) if b and b.strip() else None
+
+    def user_tokens(self):
+        """{name: token} of the people this server is shared with (family and friends). Plex keeps every
+        account's own subtitle choice, and a choice can only be changed with that account's token. The list
+        comes from plex.tv, where the owner's token is allowed to read it."""
+        if time.time() - self._users[0] > 3600:
+            users = {}
+            mid = self.req("GET", "/identity").get("machineIdentifier")
+            b = http("GET", f"https://plex.tv/api/servers/{mid}/shared_servers",
+                     {"X-Plex-Token": self.c["token"], "Accept": "application/xml"}, raw=True)
+            for s in ElementTree.fromstring(b).findall("SharedServer"):
+                if s.get("accessToken") and s.get("pending") != "1":
+                    users[s.get("username") or s.get("userID") or "?"] = s.get("accessToken")
+            self._users = (time.time(), users)
+        return self._users[1]
 
     def test(self):
         x = self.req("GET", "/identity")
@@ -298,8 +314,8 @@ class Plex:
                 return s
         return None
 
-    def item(self, local):
-        """(ratingKey, part id, [subtitle streams]) for a local file, or None"""
+    def item(self, local, token=None):
+        """(ratingKey, part id, [subtitle streams]) for a local file, or None; token: as another account sees it"""
         pp = self.plex_path(local)
         sec = self.section_for(pp)
         if not sec:
@@ -307,11 +323,11 @@ class Plex:
         t = {"show": 4, "movie": 1}.get(sec["type"])
         if not t:
             return None
-        x = self.req("GET", f"/library/sections/{sec['key']}/all", type=t, file=pp)
+        x = self.req("GET", f"/library/sections/{sec['key']}/all", token, type=t, file=pp)
         v = x.find("Video") if x is not None else None
         if v is None:
             return None
-        meta = self.req("GET", f"/library/metadata/{v.get('ratingKey')}")
+        meta = self.req("GET", f"/library/metadata/{v.get('ratingKey')}", token)
         for part in meta.iter("Part"):
             if part.get("file") == pp:
                 subs = [s.attrib for s in part.findall("Stream") if s.get("streamType") == "3"]
@@ -324,8 +340,8 @@ class Plex:
         if sec:
             self.req("GET", f"/library/sections/{sec['key']}/refresh", path=os.path.dirname(pp))
 
-    def selected_language(self, local):
-        it = self.item(local)
+    def selected_language(self, local, token=None):
+        it = self.item(local, token)
         if not it:
             return None
         sel = [s for s in it[2] if s.get("selected") == "1"]
@@ -342,12 +358,13 @@ class Plex:
             return not s.get("file") and s.get("title") == t["title"]
         return s.get("forced") != "1"
 
-    def select_dimmed(self, local, targets, mode, prev_lang, preferred, attempts=12, wait=10):
-        """after a refresh: point the token account's subtitle choice at the dimmed track (targets: lang -> match)"""
+    def select_dimmed(self, local, targets, mode, prev_lang, preferred, attempts=12, wait=10, token=None):
+        """after a refresh: point an account's subtitle choice at the dimmed track (targets: lang -> match);
+        token: another account's (default: the owner's)"""
         langs = list(targets)
         for _ in range(attempts):
             time.sleep(wait)
-            it = self.item(local)
+            it = self.item(local, token)
             if not it:
                 continue
             _, part, subs = it
@@ -374,7 +391,7 @@ class Plex:
                 return None
             s = dimmed[target]
             if s.get("selected") != "1":
-                self.req("PUT", f"/library/parts/{part}", subtitleStreamID=s.get("id"), allParts=1)
+                self.req("PUT", f"/library/parts/{part}", token, subtitleStreamID=s.get("id"), allParts=1)
             return target
         return None
 

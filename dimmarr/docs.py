@@ -190,10 +190,13 @@ DOCS = {
         "• Thorough: Dimmarr looks at four frames of every second. This is exact, and fast with a graphics card. "
         "On a processor alone, a 4K movie can take half an hour or much longer.\n\n"
         "• Quick: Dimmarr only looks at the key frames, the full pictures a video stores every few seconds. That "
-        "is around ten times less work. Most lines get the same color; a line right at a jump between a dark and "
-        "a bright scene can end up a little off.\n\n"
-        "• Automatic: Thorough with a graphics card, Quick without one.\n\n"
-        "If you change this, videos are measured again the next time they are dimmed."),
+        "is around ten times less work. Most lines get the right color; a line at a jump between a dark and a "
+        "bright scene can be off.\n\n"
+        "• Balanced: like Quick, and then a closer look at just the places where a subtitle line sits at such a "
+        "jump. Nearly as exact as Thorough for a fraction of the work.\n\n"
+        "• Automatic: Thorough with a graphics card, Balanced without one.\n\n"
+        "If you switch between Thorough and the others, videos are measured again the next time they are "
+        "dimmed."),
     "workers": ("How many files bulk work handles at the same time.",
         "Bulk work is Mass Apply and what a library scan finds. New downloads never wait behind it: they have a "
         "worker of their own, and bulk work doesn't start its next file until the download is done.\n\n"
@@ -280,6 +283,11 @@ DOCS = {
     "notify.onHealth": ("Tell me when a connection breaks or comes back.",
         "For example when Sonarr can't be reached any more."),
     "notify.onUpdate": ("Tell me about new versions.", "Once per version."),
+    "plex.allUsers": ("Switch the subtitle for family and friends too.",
+        "Plex keeps a separate subtitle choice for every account. With this on, Dimmarr also switches the "
+        "accounts you share your server with to the dimmed subtitle, but only where someone had a subtitle in "
+        "that language selected. It never turns subtitles on for anyone.\n\n"
+        "To do this, Dimmarr asks plex.tv who your server is shared with, using your token."),
     "sonarr.apiKey": ("Sonarr's API key.", "You'll find it in Sonarr under Settings → General → Security."),
     "radarr.apiKey": ("Radarr's API key.", "You'll find it in Radarr under Settings → General → Security."),
     "bazarr.apiKey": ("Bazarr's API key.", "You'll find it in Bazarr under Settings → General → Security."),

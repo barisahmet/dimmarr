@@ -455,6 +455,43 @@ class Measuring(unittest.TestCase):
         finally:
             E._have_vaapi = keep
 
+    def test_balanced_looks_closer_only_at_jumps(self):
+        d = tempfile.mkdtemp()
+        try:
+            v = {"codec_name": "hevc", "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
+            c = cfg(gpu="cpu", smoothStep=255)
+            self.assertEqual((E.measure_how(c), E.measure_how(cfg(gpu="nvidia")), E.measure_how(cfg(gpu="cpu", measureMode="quick"))),
+                             ("balanced", "full", "quick"))
+            # key frames every 4 s: black until 12 s, then white; in reality the cut is at 10 s
+            keys = [16.0] * 48 + [235.0] * 32
+            real = [16.0] * 40 + [235.0] * 40
+            import array
+            f = E._luma_file("/x.mkv", v, c, d)
+            E._luma_write(f, {"t0": 0.0, "step": .25, "kind": "sdr", "path": "/x.mkv", "sigs": ["A"]},
+                          array.array("H", [round(y * 100) for y in keys]).tobytes())
+            self.fake(lambda mode, parts: ([(a + i * .25, real[round((a + i * .25) / .25)]) for a, n in parts
+                                            for i in range(int(n / .25)) if round((a + i * .25) / .25) < len(real)], None))
+            cues = [(2.0, 3.0, "far from any change"), (10.5, 11.5, "right after the cut"), (15.0, 16.0, "in the bright part")]
+            luma = E.load_or_measure("/x.mkv", v, c, d, "A", measure_ok=False)
+            before = E.cue_levels(cues, 0.0, .25, luma[2], "sdr", c)
+            luma2, looked = E.refine("/x.mkv", v, c, d, luma, cues, "sdr")
+            after = E.cue_levels(cues, 0.0, .25, luma2[2], "sdr", c)
+            truth = E.cue_levels(cues, 0.0, .25, real, "sdr", c)
+            self.assertNotEqual(before[1][3], truth[1][3], "key frames alone get the line at the cut wrong")
+            self.assertEqual([r[3] for r in after], [r[3] for r in truth])
+            self.assertEqual(len(self.calls), 1, "one piece of the video, not all of it")
+            self.assertLess(looked, 8.0)
+            # kept in the measurement: the next run gets the same colors without decoding again
+            self.calls.clear()
+            luma3 = E.load_or_measure("/x.mkv", v, c, d, "A", measure_ok=False)
+            luma4, looked = E.refine("/x.mkv", v, c, d, luma3, cues, "sdr")
+            self.assertEqual((self.calls, looked), ([], 0.0)); self.assertEqual(luma4[2], luma2[2])
+        finally:
+            shutil.rmtree(d)
+        self.assertEqual(E._merge([[5, 6], [1, 2], [2.5, 3]], 1.0), [[1, 3], [5, 6]])
+        self.assertEqual(E._uncovered([[0, 10]], [[2, 3], [5, 7]]), [[0, 2], [3, 5], [7, 10]])
+        self.assertEqual(E._uncovered([[2, 3]], [[0, 10]]), [])
+
 class Logs(unittest.TestCase):
     def test_level_filter_includes_more_severe(self):
         ring = LG.Ring(100)
@@ -508,8 +545,8 @@ class Connections(unittest.TestCase):
         subs = [{"id": "1", "languageCode": "tur", "title": "", "selected": "1"},
                 {"id": "2", "languageCode": "tur", "title": "Colored"}, {"id": "3", "languageCode": "eng", "title": "Colored"}]
         calls = []
-        p.item = lambda local: ("10", "20", subs)
-        p.req = lambda m, path, **kw: calls.append((m, path, kw))
+        p.item = lambda local, token=None: ("10", "20", subs)
+        p.req = lambda m, path, token=None, **kw: calls.append((m, path, kw) + ((token,) if token else ()))
         R = {"tr": {"title": "Colored"}, "en": {"title": "Colored"}}
         self.assertEqual(p.select_dimmed("/v", R, "auto", "tr", ["en"], attempts=1, wait=0), "tr")
         self.assertEqual(calls[-1], ("PUT", "/library/parts/20", {"subtitleStreamID": "2", "allParts": 1}))
@@ -518,6 +555,9 @@ class Connections(unittest.TestCase):
         self.assertIsNone(p.select_dimmed("/v", {"tr": R["tr"]}, "auto", "fr", ["tr"], attempts=1, wait=0),
                           "another language was chosen on purpose: leave it")
         self.assertIsNone(p.select_dimmed("/v", {"tr": R["tr"]}, "same_language", "", ["tr"], attempts=1, wait=0))
+        calls.clear()                        # another account: its own token, only the language it had selected
+        self.assertEqual(p.select_dimmed("/v", {"tr": R["tr"]}, "same_language", "tr", [], attempts=1, wait=0, token="friend"), "tr")
+        self.assertEqual(calls[-1], ("PUT", "/library/parts/20", {"subtitleStreamID": "2", "allParts": 1}, "friend"))
 
     def test_stream_matching_and_delete_events(self):
         from dimmarr.integrations import Plex, Arr
@@ -535,8 +575,8 @@ class Connections(unittest.TestCase):
                    {"id": "9", "key": "/library/streams/9", "languageCode": "tur"},
                    {"id": "3", "index": "2", "languageCode": "tur", "selected": "1"}]
         calls = []
-        p.item = lambda local: ("1", "20", no_file)
-        p.req = lambda m, path, **kw: calls.append(kw)
+        p.item = lambda local, token=None: ("1", "20", no_file)
+        p.req = lambda m, path, token=None, **kw: calls.append(kw)
         self.assertEqual(p.select_dimmed("/v", {"tr": {"file": "v.tr.dimmed.srt", "new": True}}, "auto", "tr", ["tr"], attempts=1, wait=0), "tr")
         self.assertEqual(calls, [{"subtitleStreamID": "9", "allParts": 1}], "no file attribute: the newest external one")
         self.assertIsNone(p.select_dimmed("/v", {"tr": {"file": "v.tr.srt"}}, "auto", "tr", ["tr"], attempts=1, wait=0),

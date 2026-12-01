@@ -232,11 +232,21 @@ def measure_modes(cfg, v=None):
         hw = []
     return [m for m in hw if HW_CHECKED.get(_hw_key(m, v)) is not False] + ["cpu"]
 
-def quick_measuring(cfg, v=None):
-    """key frames only? Chosen by the user, or automatically when there is no hardware decoder: decoding every
-    frame of a 4K video on a small CPU takes hours, its key frames (one every few seconds) take minutes"""
+def measure_how(cfg, v=None):
+    """how the brightness is measured:
+      full      four frames of every second (exact; fast with a hardware decoder)
+      quick     key frames only, one every few seconds: about ten times less work
+      balanced  key frames, then a closer look only where a subtitle line sits at a jump in brightness
+    Automatic is full with a hardware decoder and balanced without one: decoding every frame of a 4K video
+    on a small CPU takes hours."""
     how = cfg.get("measureMode", "auto")
-    return how == "quick" or (how == "auto" and measure_modes(cfg, v)[0] == "cpu")
+    if how == "auto":
+        return "balanced" if measure_modes(cfg, v)[0] == "cpu" else "full"
+    return how
+
+def quick_measuring(cfg, v=None):
+    """does the measurement start from key frames only?"""
+    return measure_how(cfg, v) != "full"
 
 def _verify_hw(mode, path, cfg, tmpdir, duration, v):
     """the first time a hardware decoder meets a kind of video, a few seconds are measured with it and with
@@ -453,6 +463,91 @@ def luma_add_sig(path, v, cfg, state_dir, new_sig):
         h["sigs"] = (h.get("sigs", []) + [new_sig])[-10:]
         _luma_write(f, h, body)
         spit(_luma_link(v, cfg, state_dir, new_sig), os.path.basename(f)[:-4])
+
+REFINE_WINDOW = 1.0     # seconds around a line in which the key frames are compared
+REFINE_LEVELS = 24      # ... and how far apart their colors must be for a closer look
+REFINE_JOIN = 2.0       # spans closer than this are decoded in one go
+
+def _merge(spans, gap=0.0):
+    out = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+def _uncovered(spans, done):
+    """the parts of spans that done does not cover"""
+    out = []
+    for a, b in spans:
+        for c, d in done:
+            if d <= a or c >= b:
+                continue
+            if c > a:
+                out.append([a, c])
+            a = max(a, d)
+            if a >= b:
+                break
+        if a < b:
+            out.append([a, b])
+    return out
+
+def _jumpy(cues, t0, step, ys, kind, cfg):
+    """time spans of the lines around which the brightness changes a lot. With key frames only, nobody knows
+    where between two key frames the change happens, so the color of such a line is a guess."""
+    spans = []
+    for a, b, _ in cues:
+        i0 = max(0, int((a - REFINE_WINDOW - t0) / step))
+        i1 = min(len(ys) - 1, int((b + REFINE_WINDOW - t0) / step) + 1)
+        w = ys[i0:i1 + 1]
+        if w and level(to_nits(max(w), kind), cfg) - level(to_nits(min(w), kind), cfg) > REFINE_LEVELS:
+            spans.append([max(0.0, math.floor((a - t0) / step) * step + t0), b + step])
+    return spans
+
+def refine(video, v, cfg, state_dir, luma, cues, kind):
+    """balanced measuring: decode the video for real where a line sits at a jump in brightness, and keep the
+    result in the measurement. Returns (the improved timeline, seconds of video that were decoded)."""
+    t0, step, ys, cached = luma
+    f = _luma_file(video, v, cfg, state_dir)
+    if not os.path.exists(f):
+        return luma, 0.0
+    h, _ = _luma_read(f)
+    done = h.get("refined", [])
+    ys = list(ys)
+    tmpdir = os.path.join(state_dir, "tmp")
+    modes = measure_modes(cfg, v)
+    at_once = max(1, int(cfg.get("decoders", 1))) if modes[0] != "cpu" else 1
+    decoded = 0.0
+    for _ in range(3):                  # real samples can show a jump the key frames hid: look again, briefly
+        todo = _uncovered(_merge(_jumpy(cues, t0, step, ys, kind, cfg), REFINE_JOIN), done)
+        if not todo:
+            break
+        ok = []
+        for i in range(0, len(todo), at_once):
+            chunk = todo[i:i + at_once]
+            parts = [(a, b - a) for a, b in chunk]
+            samples = None
+            for m in modes:
+                samples, err = _measure_parts(m, video, cfg, tmpdir, parts)
+                if samples is not None:
+                    break
+            if samples is None:
+                log.debug("  closer look failed at %.0f s: %s", chunk[0][0], (err or "")[-150:])
+                continue
+            for t, y in samples:
+                k = round((t - t0) / step)
+                if 0 <= k < len(ys):
+                    ys[k] = min(65535, round(y * 100)) / 100
+            ok += chunk
+        if not ok:
+            break
+        decoded += sum(b - a for a, b in ok)
+        done = _merge(done + ok)
+    if decoded:
+        _luma_write(f, dict(h, refined=done), array.array("H", [min(65535, round(y * 100)) for y in ys]).tobytes())
+        log.info("  looked closer at %.0f s of the video where lines sit at a jump in brightness", decoded)
+    return (t0, step, ys, cached), decoded
 
 def luma_tidy(state_dir, gone, keep_days=30):
     """housekeeping: measurements of videos that are gone (gone(path) says so - a share that is merely not
@@ -880,6 +975,7 @@ def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=l
     # the brightness is measured in the background as soon as it is clear that there is work to do: reading a
     # subtitle track out of a big video can take a minute on hard disks, and the two do not have to wait for
     # each other
+    how = measure_how(cfg, v)
     measuring = {}
     low = getattr(_tl, "low", False)
     def measure_now():
@@ -975,6 +1071,11 @@ def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=l
                 if "error" in measuring:
                     raise measuring["error"]
                 luma, measure_s = measuring["luma"], measuring["seconds"]
+            if how == "balanced":
+                tm = time.time()
+                luma, looked = refine(video, v, cfg, state_dir, luma, cues, kind)
+                if looked:
+                    measure_s = round((measure_s or 0) + time.time() - tm, 1)
             t0, step, ys, cached = luma
             colored, rows = colorize(cues, t0, step, ys, kind, lcfg)
             chash = hashlib.sha1(colored.encode()).hexdigest()

@@ -78,7 +78,7 @@ SECTIONS = [
         S("vaapiDevice", "text", "VAAPI Device", "/dev/dri/renderD128", showIf={"gpu": "vaapi"}, advanced=True),
         S("decoders", "number", "Parallel Decoders", 2, min=1, max=8),
         S("measureMode", "select", "Measuring", "auto",
-          options=[["auto", "Automatic"], ["full", "Thorough"], ["quick", "Quick (key frames only)"]]),
+          options=[["auto", "Automatic"], ["full", "Thorough"], ["balanced", "Balanced"], ["quick", "Quick"]]),
         S("workers", "number", "Bulk Workers", 1, min=1, max=8),
         S("lowPriority", "bool", "Low Priority Bulk Work", True),
         S("waitForPlex", "bool", "Wait for Plex", True),
@@ -146,7 +146,8 @@ CONNECTIONS = {
         S("refresh", "bool", "Refresh Plex", True),
         S("select", "select", "Select the Dimmed Subtitle", "auto",
           options=[["auto", "Automatically"], ["same_language", "Only if I had that language selected"],
-                   ["never", "Never"]]))},
+                   ["never", "Never"]]),
+        S("allUsers", "bool", "Also for the People I Share With", False))},
 }
 
 STYLE_KEYS = ["darkNits", "brightNits", "darkColor", "brightColor", "curve", "gamma", "bold", "keepItalics",
