@@ -120,6 +120,47 @@ class Real(unittest.TestCase):
                           if s["codec_type"] == "subtitle" and E.is_ours(s, c)}
                 self.assertTrue(set(av) <= dimmed | {"und"}, (sorted(av), sorted(dimmed)))
 
+    def test_5_picture_subtitles_of_real_discs(self):
+        from dimmarr import pgs
+        def packets(p, i):
+            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(i), "-show_entries", "packet=pts_time,size",
+                                "-of", "csv=p=0", p], capture_output=True, text=True, check=True)
+            return [tuple(l.split(",")[:2]) for l in r.stdout.split()]
+        def sup(p, i):
+            out = os.path.join(self.work, "_x.sup")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", p, "-map", f"0:{i}", "-c", "copy", *E.SUB_TIMES, out], check=True)
+            with open(out, "rb") as f:
+                return f.read()
+        c = dict(self.cfg, pictureSubtitles=True, languageMode="all", sources="embedded_only", originalHandling="keep",
+                 trackTitle="Dimmed", minCues=1, includeUndetermined=True)
+        seen = 0
+        for n in self.names:
+            before = probe(os.path.join(FX, n + ".mkv"))
+            picks = {l: E.pick_source(x, c) for l, x in E.available(os.path.join(FX, n + ".mkv"), before, c).items()}
+            picks = {l: pk[1] for l, pk in picks.items() if pk and pk[1].get("picture")}     # languages without text
+            if not picks:
+                continue
+            with self.subTest(n):
+                v = os.path.join(self.work, "pic-" + n + ".mkv")
+                shutil.copy2(os.path.join(FX, n + ".mkv"), v)
+                lang, src = sorted(picks.items())[0]
+                r = E.process(v, c, self.db, self.state, job_langs=[lang], style_fp="fp")
+                self.assertTrue(r.remuxed)
+                after = probe(v)
+                new = [s for s in after["streams"] if tg(s).get("dimmarr") and s["codec_name"] == "hdmv_pgs_subtitle"]
+                self.assertEqual(len(new), 1)
+                self.assertEqual(packets(v, new[0]["index"]), packets(v, src["index"]), "same packets at the same times")
+                self.assertEqual(packets(v, src["index"]), packets(os.path.join(FX, n + ".mkv"), src["index"]))
+                a, b = sup(v, src["index"]), sup(v, new[0]["index"])
+                self.assertEqual(pgs.cues(a), pgs.cues(b))
+                self.assertEqual(len(a), len(b))
+                changed = sum(x != y for x, y in zip(a, b))
+                lines = r.events[0][2]
+                self.assertEqual(changed > 0, lines["bright"] < lines["lines"], "only palettes differ, and only for dimmed lines")
+                self.assertLess(changed, len(a) // 50)
+                seen += 1
+        print(f"\n  picture subtitles dimmed in {seen} clips", flush=True)
+
 @unittest.skipUnless(os.environ.get("DIMMARR_PLEX_TOKEN") and os.environ.get("DIMMARR_PLEX_SAMPLE"), "no live Plex")
 class LivePlex(unittest.TestCase):
     """the exact Plex calls Dimmarr makes, against a live server (refresh is harmless)"""

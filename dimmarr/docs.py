@@ -50,7 +50,8 @@ DOCS = {
         "A language can have two originals: a subtitle file (what Bazarr downloads) and a text track inside the "
         "video (what the release came with). This setting picks the one Dimmarr dims.\n\n"
         "Subtitle files are usually the better choice, because that's the one you or Bazarr picked on purpose.\n\n"
-        "Picture subtitles (PGS, VobSub) can't be dimmed at all. They are images, not text."),
+        "Picture subtitles (PGS) are only used when a language has no text subtitle at all, and only if you "
+        "turn on Dim Picture Subtitles."),
     "skipForced": ("Don't touch forced subtitles.",
         "Forced subtitles only translate signs and the odd foreign sentence. They are short and rarely worth "
         "dimming."),
@@ -60,6 +61,17 @@ DOCS = {
     "includeUndetermined": ("Also dim tracks that don't say what language they are.",
         "Some tracks inside a video have no language set (shown as 'und'). Dimmarr skips them because it can't "
         "tell what they are. Turn this on to dim them anyway."),
+    "pictureSubtitles": ("Also dim the picture subtitles of Blu-ray discs.",
+        "Discs carry their subtitles as pictures (PGS), not as text. There is no text to recolor, but every "
+        "picture is drawn with a handful of colors, and Dimmarr can darken those by the same amount it would dim "
+        "a line of text.\n\n"
+        "• Only for a language that has no text subtitle. Text is always the better original.\n"
+        "• Only in MKV files, and the dimmed copy always becomes a track inside the video: next to the original, "
+        "or in its place if you chose Overwrite together with 'Replace the track inside the video'. Media servers "
+        "don't read picture subtitles from a separate file, so the External file output doesn't apply here. The "
+        "video file is written again (picture and sound are copied as they are).\n"
+        "• One picture gets one brightness, like one line of text.\n\n"
+        "DVD subtitles (VobSub) can't be dimmed."),
     "outputMode": ("Where the dimmed subtitle goes for new downloads.",
         "This is used for everything that arrives by itself (Sonarr, Radarr, Bazarr, the library scan) and is the "
         "choice the Process button starts with.\n\n"

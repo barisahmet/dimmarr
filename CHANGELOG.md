@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- **Picture subtitles (PGS) can be dimmed.** The subtitles of Blu-ray discs are images, so there is no text to
+  recolor; Dimmarr darkens the colors each picture is drawn with instead, by the amount a line of text would be
+  dimmed. Off by default (Settings → Subtitles → Dim Picture Subtitles). Only for languages without a text
+  subtitle, only in MKV files, and always as a track inside the video. This is new: it was tried on subtitles
+  of real discs and looked at through ffmpeg's decoder, not yet on many players. If it looks wrong on yours,
+  Undo Dimming takes the track out again, and an issue with the player's name helps.
+
 ## 0.2.1
 
 Fixes for wrong results; worth updating for.

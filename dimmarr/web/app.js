@@ -981,7 +981,7 @@ route(/^\/settings\/(media|subtitles|dimming|processing|general|ui)$/, async (m,
     }
     c.appendChild(fs);
     if (sec.id === "dimming") c.appendChild(h(`<div id="dimDemo">${dimmingDemo(vals)}</div>`));
-    if (sec.id === "subtitles") c.appendChild(h(`<div class="alert info">${icon("info")}<div>Picture subtitles (PGS, VobSub) are images, not text, so they can't be recolored. Text subtitles work: SRT, ASS, WebVTT and MP4 text, as a file or inside the video.</div></div>`));
+    if (sec.id === "subtitles") c.appendChild(h(`<div class="alert info">${icon("info")}<div>Text subtitles are dimmed line by line: SRT, ASS, WebVTT and MP4 text, as a file or inside the video. The picture subtitles of Blu-ray discs (PGS) can be darkened too, see Dim Picture Subtitles below. DVD subtitles (VobSub) can't.</div></div>`));
     if (sec.id === "general") c.appendChild(h(`<div class="alert info">${icon("info")}<div>Bind Address, Port and URL Base take effect after a restart (System → Status → Restart).</div></div>`));
   }
   draw();

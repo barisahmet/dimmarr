@@ -2,11 +2,12 @@
 (embedded track or external file). The library file is only ever replaced atomically after verification."""
 import array, hashlib, json, logging, math, os, re, shutil, statistics, subprocess, tempfile, threading, time, zlib
 
-from . import languages as L
+from . import languages as L, pgs
 
 log = logging.getLogger("dimmarr.engine")
 
 TEXT_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+PICTURE_CODEC = "hdmv_pgs_subtitle"     # PGS, the picture subtitles of Blu-ray discs (see pgs.py)
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt")
 # videos Dimmarr handles: MKV can take an added track; the others get external files (or an overwritten original)
 VIDEO_EXTS = (".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".mts", ".wmv", ".webm", ".mpg", ".mpeg")
@@ -144,10 +145,18 @@ def embedded(info, cfg):
             continue
         t = tags(s)
         out.append({"index": s["index"], "lang": L.normalize(t.get("language")), "codec": s.get("codec_name"),
-                    "text": s.get("codec_name") in TEXT_CODECS, "forced": bool(s.get("disposition", {}).get("forced")),
+                    "text": s.get("codec_name") in TEXT_CODECS, "picture": s.get("codec_name") == PICTURE_CODEC,
+                    "forced": bool(s.get("disposition", {}).get("forced")),
                     "hi": is_hi(s), "default": bool(s.get("disposition", {}).get("default")),
                     "ours": is_ours(s, cfg), "title": t.get("title", "")})
     return out
+
+def _original(x, cfg, mkv):
+    """is this track inside the video something Dimmarr makes a dimmed copy of? Picture subtitles only in an
+    MKV: the dimmed pictures have to go back into the video, media servers do not read them from a file."""
+    if x["ours"] or (x["forced"] and cfg["skipForced"]) or not (x["lang"] or cfg["includeUndetermined"]):
+        return False
+    return x["text"] or (x["picture"] and mkv and bool(cfg.get("pictureSubtitles")))
 
 def available(video, info, cfg):
     """languages that could be dimmed: {lang: {"ext": [...], "emb": [...]}} (originals only)"""
@@ -158,14 +167,13 @@ def available(video, info, cfg):
         if x["lang"] or cfg["includeUndetermined"]:
             res.setdefault(x["lang"] or "und", {"ext": [], "emb": []})["ext"].append(x)
     for x in embedded(info, cfg) if info else []:
-        if x["ours"] or not x["text"] or (x["forced"] and cfg["skipForced"]):
-            continue
-        if x["lang"] or cfg["includeUndetermined"]:
+        if _original(x, cfg, video.lower().endswith(".mkv")):
             res.setdefault(x["lang"] or "und", {"ext": [], "emb": []})["emb"].append(x)
     return res
 
 def pick_source(cands, cfg):
-    """('ext', sidecar) or ('emb', stream) for one language, following the source preference"""
+    """('ext', sidecar) or ('emb', stream) for one language, following the source preference. Text always comes
+    before pictures: it is dimmed line by line with the exact color, and it costs next to nothing."""
     def best(lst):
         if not lst:
             return None
@@ -174,9 +182,11 @@ def pick_source(cands, cfg):
             if normal:
                 return normal[0]
         return lst[0]
-    ext, emb = best(cands["ext"]), best(cands["emb"])
+    ext, emb = best(cands["ext"]), best([x for x in cands["emb"] if x["text"]])
     order = {"external_first": [("ext", ext), ("emb", emb)], "embedded_first": [("emb", emb), ("ext", ext)],
              "external_only": [("ext", ext)], "embedded_only": [("emb", emb)]}[cfg["sources"]]
+    if cfg["sources"] != "external_only":
+        order.append(("emb", best([x for x in cands["emb"] if x["picture"]])))
     for kind, x in order:
         if x:
             return kind, x
@@ -644,7 +654,10 @@ def parse_srt(text):
     return cues
 
 def load_cues(src_file, cfg, tmpdir, lang=None):
-    """any text subtitle file -> [(start, end, srt-style text)]; lang helps to read files that are not UTF-8"""
+    """any subtitle file -> [(start, end, srt-style text)]; lang helps to read files that are not UTF-8.
+    Picture subtitles (.sup) have no text: one entry per picture."""
+    if src_file.lower().endswith(".sup"):
+        return pgs.cues(slurp(src_file, "rb"))
     if src_file.lower().endswith((".ass", ".ssa", ".vtt")):
         conv = os.path.join(tmpdir, f"conv-{threading.get_ident()}.srt")
         r = run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", src_file, "-c:s", "srt", conv], timeout=600)
@@ -775,8 +788,13 @@ def render_ass(rows, cfg):
 
 RENDER = {"srt": render_srt, "vtt": render_vtt, "ass": render_ass}
 
-def colorize(cues, t0, step, ys, kind, cfg):
+def colorize(cues, t0, step, ys, kind, cfg, pictures=None):
+    """the dimmed subtitle and the rows it was made from. pictures: the .sup file the cues came from; the result
+    is then that file with the palette of every picture multiplied by the color a text line would get (white
+    text ends up the very same color)."""
     rows = cue_levels(cues, t0, step, ys, kind, cfg)
+    if pictures is not None:
+        return pgs.dim(pictures, [[c / 255 for c in _rgb(color_for(r[3], cfg))] for r in rows]), rows
     return RENDER[cfg["outputFormat"]](rows, cfg), rows
 
 # ---------------------------------------------------------------- processing one file
@@ -922,22 +940,28 @@ def _ours_by_lang(emb):
             out.setdefault(x["lang"] or "und", []).append(x)
     return out
 
+def _track_format(x):
+    return "sup" if x["picture"] else "ass" if x["codec"] in ("ass", "ssa") else "srt"
+
 def _extract_track(video, x, lang, tmpdir, temp_files):
-    """an embedded text track as a temporary file (ASS stays ASS, everything else becomes SRT)"""
-    is_ass = x["codec"] in ("ass", "ssa")
-    f = os.path.join(tmpdir, f"orig-{threading.get_ident()}-{lang}{'.ass' if is_ass else '.srt'}")
+    """a track inside the video as a temporary file (ASS stays ASS, pictures stay pictures, other text becomes SRT)"""
+    fmt = _track_format(x)
+    f = os.path.join(tmpdir, f"orig-{threading.get_ident()}-{lang}.{fmt}")
     temp_files.append(f)
     r = run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", video, "-map", f"0:{x['index']}",
-             "-c:s", "copy" if is_ass else "srt"] + SUB_TIMES + [f], timeout=3600)
+             "-c:s", "srt" if fmt == "srt" else "copy"] + SUB_TIMES + [f], timeout=3600)
     if r.returncode or not os.path.exists(f) or not os.path.getsize(f):
         raise RuntimeError(f"[{lang}] could not read embedded subtitle: " + r.stderr.strip()[-200:])
     return f
+
+def _save(path, colored):
+    spit(path, colored, "wb" if isinstance(colored, bytes) else "w")
 
 def _write_beside(target, text, st, mode, temp_files):
     """text as a new private file next to target, owned like st; the caller moves it into place"""
     tmp = tmp_beside(target, ".dimmarr.tmp")
     temp_files.append(tmp)
-    spit(tmp, text)
+    _save(tmp, text)
     _own(tmp, st, mode)
     return tmp
 
@@ -1017,8 +1041,8 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
     no_rewrite = ((known or {}).get("info") or {}).get("noRewrite") == vsig0
     rewritable = is_mkv and not no_rewrite
     finfo = {"video": video_label(v), "duration": float(info["format"].get("duration") or 0),
-             "ownSig": own_sig if own_sig == vsig0 else None, "embLangs": emb_langs(info, cfg),
-             "noRewrite": vsig0 if no_rewrite else None}
+             "ownSig": own_sig if own_sig == vsig0 else None, "embLangs": emb_langs(video, info, cfg),
+             "embFor": emb_rules(cfg), "noRewrite": vsig0 if no_rewrite else None}
     req_mode = output or cfg["outputMode"]
     if req_mode not in OUTPUTS:
         raise RuntimeError(f"unknown output {req_mode!r}")
@@ -1068,6 +1092,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             ow = None                  # overwrite: {"kind": "ext", "orig"} or {"kind": "emb", "meta"}
             extract_to = None
             emb_index = None
+            pic = False                # a picture subtitle: its dimmed copy can only live inside the video
             if b:                      # overwritten before: the backup is the original
                 mode, src_file = "overwrite", b["backup"]
                 if b["kind"] == "ext":
@@ -1078,6 +1103,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                     ow = {"kind": "emb", "meta": b["meta"]}
                 hi = bool((b["meta"] or {}).get("hi"))
                 src_default = False
+                pic = b["kind"] == "emb" and (b["meta"] or {}).get("format") == "sup"
             else:
                 pick = pick_source(avail[lang], cfg) if lang in avail else None
                 if not pick:
@@ -1088,7 +1114,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                 if kind_src == "ext":
                     src_file, ssig, desc = x["path"], sig(x["path"]), "external"
                 else:
-                    is_ass = x["codec"] in ("ass", "ssa")
+                    pic = x["picture"]
                     src_file = None            # read out of the video below, only if this language needs work
                     ssig, desc = f"emb:{vsig0}", f"embedded #{x['index']}"
                     emb_index = x["index"]
@@ -1106,12 +1132,14 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                     elif rewritable and cfg.get("overwriteEmbedded") == "replace":
                         ow = {"kind": "emb", "meta": {"title": x["title"], "default": x["default"],
                                                       "forced": x["forced"], "hi": x["hi"],
-                                                      "format": "ass" if is_ass else "srt"}}
+                                                      "format": _track_format(x)}}
                     else:
                         mode = "external"          # video left untouched (setting), or it cannot be written again
-                if kind_src == "emb" and mode == "embedded" and cfg["originalHandling"] == "extract":
+                if pic and mode == "external":
+                    mode = "embedded"              # no media server reads picture subtitles from a file
+                if kind_src == "emb" and mode == "embedded" and cfg["originalHandling"] == "extract" and not pic:
                     extract_to = (f"{os.path.splitext(video)[0]}.{lang}{'.sdh' if x['hi'] else ''}"
-                                  f"{'.forced' if x['forced'] else ''}{'.ass' if is_ass else '.srt'}")
+                                  f"{'.forced' if x['forced'] else ''}.{_track_format(x)}")
                     if os.path.exists(extract_to):
                         extract_to = None       # an external file of that name already exists: keep embedded
             if mode == "overwrite":
@@ -1119,6 +1147,13 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                 lcfg = dict(cfg, outputFormat=fmt)
             else:
                 lcfg = emb_cfg if mode == "embedded" else ext_cfg
+            if pic:
+                lcfg = dict(cfg, outputFormat="sup")
+                if not rewritable:
+                    why = "picture subtitles can only be dimmed inside the video, and this video cannot be written again"
+                    res.events.append((lang, "skipped", {"reason": why, "source": desc}))
+                    db.put_track(video, lang, src=desc, ssig=ssig, status="skipped", style=style_fp, err=why)
+                    continue
             p = prev.get(lang, {})
             if mode == "embedded":
                 have_out = bool(ours_by_lang.get(lang))
@@ -1153,8 +1188,8 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                 if looked:
                     measure_s = round((measure_s or 0) + time.time() - tm, 1)
             t0, step, ys, cached = luma
-            colored, rows = colorize(cues, t0, step, ys, kind, lcfg)
-            chash = hashlib.sha1(colored.encode()).hexdigest()
+            colored, rows = colorize(cues, t0, step, ys, kind, lcfg, slurp(src_file, "rb") if pic else None)
+            chash = hashlib.sha1(colored if pic else colored.encode()).hexdigest()
             lv = [r_[3] for r_ in rows]
             lo, hi_ = level_range(cfg)
             stats = {"lines": len(rows), "bright": sum(l_ == hi_ for l_ in lv), "darkest": sum(l_ <= lo + 5 for l_ in lv),
@@ -1224,13 +1259,18 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                 res.targets[lang] = {"file": os.path.basename(orig)}
             elif pl["mode"] == "embedded":
                 res.targets[lang] = {"title": render_title(cfg, lang)}
+                if pl["fmt"] == "sup":         # pictures took over from a text original that is gone: its dimmed
+                    for fmt in RENDER:         # file would be a second, outdated dimmed subtitle
+                        old = ext_out_path(video, lang, dict(cfg, outputFormat=fmt))
+                        if os.path.exists(old):
+                            os.remove(old)
         new_sig = sig(video)
         if res.remuxed and new_sig != out_sig:
             raise RuntimeError("the video was replaced right after Dimmarr wrote it; it will be checked again")
         if res.remuxed:
             luma_add_sig(video, v, cfg, state_dir, new_sig)
             info2 = probe(video)
-            finfo.update(ownSig=new_sig, embLangs=emb_langs(info2, cfg))
+            finfo.update(ownSig=new_sig, embLangs=emb_langs(video, info2, cfg))
             avail2 = available(video, info2, cfg)
             db.put_file(video, new_sig, finfo, sorted(set(avail2) | set(bks) |
                                                      {pl["lang"] for pl in plan if pl["mode"] == "overwrite"}))
@@ -1334,7 +1374,8 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
                 luma_add_sig(video, v, cfg, state_dir, new_sig)
                 info2 = probe(video)
                 f = db.file(video) or {}
-                finfo = dict(f.get("info") or {}, ownSig=new_sig, embLangs=emb_langs(info2, cfg))
+                finfo = dict(f.get("info") or {}, ownSig=new_sig, embLangs=emb_langs(video, info2, cfg),
+                             embFor=emb_rules(cfg))
                 db.put_file(video, new_sig, finfo, sorted(available(video, info2, cfg)))
         # external: remove dimmed files, restore overwritten ones
         for x in sidecars(video, cfg):
@@ -1370,13 +1411,14 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
         res.targets[l] = {"any": True}
     return res
 
-def emb_langs(info, cfg):
-    """languages of embedded text originals (for the library index; sidecars are listed on every scan)"""
-    out = set()
-    for x in embedded(info, cfg):
-        if x["text"] and not x["ours"] and not (x["forced"] and cfg["skipForced"]) and (x["lang"] or cfg["includeUndetermined"]):
-            out.add(x["lang"] or "und")
-    return sorted(out)
+def emb_langs(video, info, cfg):
+    """languages of the originals inside the video (for the library index; sidecars are listed on every scan)"""
+    mkv = video.lower().endswith(".mkv")
+    return sorted({x["lang"] or "und" for x in embedded(info, cfg) if _original(x, cfg, mkv)})
+
+def emb_rules(cfg):
+    """the settings emb_langs() depends on: the index entry of a file is made again when they change"""
+    return [bool(cfg["skipForced"]), bool(cfg["includeUndetermined"]), bool(cfg.get("pictureSubtitles"))]
 
 def tmp_beside(path, suffix):
     """a new, private temporary file next to path (exclusive create: never an existing file or symlink)"""
@@ -1463,7 +1505,7 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
     for n, pl in enumerate(plan, 1):
         ext = pl["fmt"]
         cp = os.path.join(tmpdir, f"col-{tid}-{pl['lang']}.{ext}")
-        spit(cp, pl["colored"]); temp_files.append(cp)
+        _save(cp, pl["colored"]); temp_files.append(cp)
         inputs += _sub_input(cp, ext)
         maps += ["-map", str(n)]
     out = tmp_beside(video, ".dimmarr.tmp.mkv")
@@ -1558,15 +1600,14 @@ def preview(video, lang, cfg, db, state_dir):
     kind = luma_kind(v)
     tmpdir = os.path.join(state_dir, "tmp"); os.makedirs(tmpdir, exist_ok=True)
     kind_src, x = ("bk", {"path": bk["backup"]}) if bk else pick_source(avail[lang], cfg)
-    if kind_src in ("ext", "bk"):
-        cues = load_cues(x["path"], cfg, tmpdir, lang)
-    else:
-        f = os.path.join(tmpdir, f"prev-{threading.get_ident()}.srt")
-        r = run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", video, "-map", f"0:{x['index']}", "-c:s", "srt"] +
-                SUB_TIMES + [f], timeout=600)
-        if r.returncode:
-            raise RuntimeError(r.stderr.strip()[-200:])
-        cues = parse_srt(read_text(f, cfg["encodings"], lang)); os.remove(f)
+    temp = []
+    try:
+        cues = load_cues(x["path"] if kind_src in ("ext", "bk") else _extract_track(video, x, lang, tmpdir, temp),
+                         cfg, tmpdir, lang)
+    finally:
+        for f in temp:
+            if os.path.exists(f):
+                os.remove(f)
     rows = cue_levels(cues, t0, step, ys, kind, cfg)
     per = max(1, int(round(2.0 / step)))     # one point per ~2 s
     curve = []
@@ -1574,5 +1615,5 @@ def preview(video, lang, cfg, db, state_dir):
         chunk = ys[i:i + per]
         curve.append([round(t0 + i * step, 1), round(to_nits(statistics.fmean(chunk), kind), 3)])
     return {"kind": KIND_LABEL[kind], "curve": curve, "darkNits": cfg["darkNits"], "brightNits": cfg["brightNits"],
-            "lines": [[round(a, 2), round(b, 2), re.sub(r"<[^>]+>", "", t)[:120], color_for(l_, cfg), round(n, 3)]
+            "lines": [[round(a, 2), round(b, 2), re.sub(r"<[^>]+>", "", t)[:120] or "(picture)", color_for(l_, cfg), round(n, 3)]
                       for a, b, t, l_, n in rows]}

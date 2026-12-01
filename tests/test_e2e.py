@@ -2,7 +2,7 @@
 A 20 s clip: black for 10 s, white for 10 s; one subtitle line in each half."""
 import http.cookiejar, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from dimmarr import config as C, engine as E, web as W
+from dimmarr import config as C, engine as E, pgs as P, web as W
 from dimmarr.app import App
 from dimmarr.db import DB
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -67,17 +67,23 @@ def extract(p, idx, ext="srt"):
 
 def write_sup(path, sets):
     """a tiny picture subtitle file (PGS). sets: [(seconds, shown, brightness of the text 16..235)] in file order;
-    a shown set draws an 8x4 block, the others clear the screen"""
+    a shown set draws an 8x4 block, the others clear the screen. Brightness None: a "normal" set without a palette
+    (the picture on screen changes and keeps its colors); negative: a "normal" set that sends only the text color;
+    a fourth value "again": an acquisition point (the whole picture once more, for players that jump in)."""
     import struct
     out = bytearray()
     def seg(t, kind, payload):
         out.extend(b"PG" + struct.pack(">IIBH", round(t * 90000), 0, kind, len(payload)) + payload)
-    for n, (t, shown, y) in enumerate(sets):
+    for n, (t, shown, y, *how) in enumerate(sets):
         obj = struct.pack(">HBBHH", 0, 0, 0, 100, 150) if shown else b""
-        seg(t, 0x16, struct.pack(">HHBHBBBB", 320, 180, 0x10, n, 0x80 if shown else 0, 0, 0, 1 if shown else 0) + obj)
+        fresh = shown and y is not None and y > 0
+        seg(t, 0x16, struct.pack(">HHBHBBBB", 320, 180, 0x10, n, (0x40 if how else 0x80) if fresh else 0, 0, 0, 1 if shown else 0) + obj)
         seg(t, 0x17, struct.pack(">BBHHHH", 1, 0, 100, 150, 8, 4))
-        if shown:
+        if fresh:
             seg(t, 0x14, bytes([0, 0, 0, 16, 128, 128, 0, 1, y, 128, 128, 255, 2, 16, 128, 128, 255]))   # clear, text, outline
+        elif y is not None and y < 0:
+            seg(t, 0x14, bytes([0, 1, 1, -y, 128, 128, 255]))
+        if shown:
             rle = bytes([0, 0x88, 1, 0, 0]) * 4                                  # four lines of eight pixels of color 1
             seg(t, 0x15, struct.pack(">HBB", 0, 0, 0xC0) + (len(rle) + 4).to_bytes(3, "big") + struct.pack(">HH", 8, 4) + rle)
         seg(t, 0x80, b"")
@@ -89,6 +95,21 @@ def packets(p, stream):
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(stream), "-show_entries", "packet=pts_time,size",
                         "-of", "csv=p=0", p], capture_output=True, text=True, check=True)
     return [tuple(l.split(",")[:2]) for l in r.stdout.split()]
+
+
+def pictures(p, stream):
+    """[(seconds, brightness of the text, of the outline, how solid the text is)] of the pictures in a PGS track"""
+    out = os.path.join(TMP, "x.sup")
+    sh("ffmpeg", "-v", "error", "-y", "-i", p, "-map", f"0:{stream}", "-c", "copy", *E.SUB_TIMES, out)
+    with open(out, "rb") as f:
+        data = f.read()
+    return [(round(t, 2), data[pals[0][0] + 6], data[pals[0][0] + 11], data[pals[0][0] + 9])
+            for t, shown, fresh, pals in P._sets(data) if shown and fresh]
+
+# pictures like the lines of TR: three over the black half of the clip, two over the white half
+PICS = [(0, False, 0), (1, True, 235), (3, False, 0), (4, True, 235), (5, False, 0), (6, True, 235), (7, False, 0),
+        (12, True, 235), (14, False, 0), (15, True, 235), (16, False, 0)]
+DARK = 16 + round(219 * 0x48 / 255)        # white text times the darkest color (#484848)
 
 
 def places(p, stream):
@@ -127,6 +148,16 @@ class Engine(unittest.TestCase):
 
     def run_(self, v, **kw):
         return E.process(v, self.cfg, self.db, self.state, style_fp="fp", **kw)
+
+    def pic_video(self, sets=PICS, name="Movie (2020).mkv", lang="eng", tr=False):
+        """a video with one picture subtitle track"""
+        sup, v = os.path.join(self.d, "pic.sup"), os.path.join(self.lib, name)
+        write_sup(sup, sets)
+        sh("ffmpeg", "-v", "error", "-y", "-i", f"{SRC}/plain.mkv", "-i", sup, "-map", "0", "-map", "1", "-c", "copy",
+           *E.SUB_TIMES, "-metadata:s:s:0", f"language={lang}", "-metadata:s:s:0", "title=Disc", v)
+        if tr:
+            shutil.copy(f"{SRC}/tr.srt", os.path.splitext(v)[0] + ".tr.srt")
+        return v
 
     def test_01_external_to_embedded(self):
         v = self.video()
@@ -545,6 +576,138 @@ class Engine(unittest.TestCase):
         a, b = subs(v2)
         self.assertEqual([t for t, _ in packets(v2, b["index"])], [t for t, _ in packets(v2, a["index"])],
                          "the dimmed track has the times of the track it was made from")
+
+    def test_30_picture_subtitles(self):
+        v = self.pic_video()
+        with self.assertRaises(E.Skip, msg="off unless asked for"):
+            self.run_(v)
+        self.cfg["pictureSubtitles"] = True
+        orig = subs(v)[0]["index"]
+        before = packets(v, orig)
+        res = self.run_(v)
+        self.assertTrue(res.remuxed)
+        self.assertEqual([e[:2] for e in res.events], [("en", "processed")])
+        a, b = subs(v)
+        self.assertEqual((a["codec_name"], b["codec_name"]), ("hdmv_pgs_subtitle",) * 2)
+        self.assertEqual((tg(b)["language"], tg(b)["title"], tg(b)["dimmarr"], tg(a)["title"]), ("eng", "Dimmed", "1", "Disc"))
+        self.assertEqual(packets(v, a["index"]), before, "the original track is exactly as it was")
+        self.assertEqual(pictures(v, a["index"]), [(t, 235, 16, 255) for t in (1, 4, 6, 12, 15)])
+        self.assertEqual(pictures(v, b["index"]), [(1, DARK, 16, 255), (4, DARK, 16, 255), (6, DARK, 16, 255),
+                                                   (12, 235, 16, 255), (15, 235, 16, 255)],
+                         "dark scene: darker text; outline and transparency untouched; bright scene: as it was")
+        self.assertEqual([p[0] for p in packets(v, b["index"])], [p[0] for p in before], "and at the same times")
+        self.assertEqual(res.events[0][2]["lines"], 5)
+        with self.assertRaises(E.Skip):
+            self.run_(v)                                   # up to date
+        self.assertEqual(E.preview(v, "en", self.cfg, self.db, self.state)["lines"][0][2:4], ["(picture)", "#484848"])
+        self.assertTrue(E.undo(v, self.cfg, self.db, self.state).remuxed)
+        self.assertEqual(len(subs(v)), 1)
+        self.assertEqual(packets(v, subs(v)[0]["index"]), before)
+
+    def test_31_text_comes_before_pictures(self):
+        self.cfg["pictureSubtitles"] = True
+        v = self.pic_video(lang="tur", tr=True)             # Turkish as pictures and as a text file
+        self.run_(v)
+        self.assertEqual([x["codec_name"] for x in subs(v)], ["hdmv_pgs_subtitle", "subrip"], "the text was dimmed")
+        v2 = self.pic_video(name="Other (2021).mkv", tr=True)      # English pictures, Turkish text: both in one go
+        res = self.run_(v2)
+        self.assertEqual(sorted(e[0] for e in res.events), ["en", "tr"])
+        self.assertEqual(sorted((tg(x)["language"], x["codec_name"]) for x in subs(v2) if tg(x).get("dimmarr")),
+                         [("eng", "hdmv_pgs_subtitle"), ("tur", "subrip")])
+        mp4 = os.path.join(self.lib, "Clip.mp4")            # not an MKV: nowhere to put dimmed pictures
+        shutil.copy(f"{SRC}/plain.mp4", mp4)
+        self.assertEqual(E.emb_langs(mp4, {"streams": [{"index": 2, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle",
+                                                        "tags": {"language": "eng"}}]}, self.cfg), [])
+
+    def test_32_pictures_replace_the_original_track(self):
+        self.cfg.update(pictureSubtitles=True, overwriteEmbedded="replace")
+        v = self.pic_video()
+        before = packets(v, subs(v)[0]["index"])
+        self.run_(v, output="overwrite")
+        only, = subs(v)
+        self.assertEqual((tg(only)["title"], tg(only)["dimmarr"]), ("Disc", "1"), "looks like the track it replaced")
+        self.assertEqual([p[1] for p in pictures(v, only["index"])], [DARK] * 3 + [235] * 2)
+        bk = self.db.backups(v)["en"]
+        self.assertTrue(bk["backup"].endswith(".sup"))
+        with self.assertRaises(E.Skip):
+            self.run_(v, output="overwrite")
+        self.cfg["darkColor"] = "#808080"                   # a new style: dimmed again from the backup
+        E.process(v, self.cfg, self.db, self.state, style_fp="another style", output="overwrite")
+        self.assertEqual(pictures(v, subs(v)[0]["index"])[0][1], 16 + round(219 * 0x80 / 255))
+        E.undo(v, self.cfg, self.db, self.state)
+        only, = subs(v)
+        self.assertNotIn("dimmarr", tg(only))
+        self.assertEqual([p[1] for p in pictures(v, only["index"])], [235] * 5, "the original pictures are back")
+        self.assertEqual([p[0] for p in packets(v, only["index"])], [p[0] for p in before])
+
+    def test_33_pictures_stored_ahead_of_time(self):
+        self.cfg["pictureSubtitles"] = True
+        early = PICS[:3] + [PICS[7]] + PICS[3:7] + PICS[8:]        # the bright one at 12 s sits before the one at 4 s
+        v = self.pic_video(early, tr=True)
+        sig = E.sig(v)
+        self.assertEqual([float(t) for t, _ in packets(v, subs(v)[0]["index"])], [0, 1, 3, 12, 4, 5, 6, 7, 14, 15, 16])
+        with self.assertLogs("dimmarr.engine", "WARNING"):
+            res = self.run_(v)
+        self.assertEqual(E.sig(v), sig, "a video ffmpeg cannot copy exactly is not written again")
+        self.assertEqual(sorted((e[0], e[1]) for e in res.events), [("en", "skipped"), ("tr", "processed")],
+                         "the text subtitle becomes a file; the pictures have nowhere to go")
+        self.assertIn("cannot be written again", self.db.tracks(v)["en"]["err"])
+        # read out of such a video, the pictures still come with their real times
+        self.assertEqual([p[0] for p in pictures(v, subs(v)[0]["index"])], [1, 4, 6, 12, 15])
+
+    def test_34_reading_picture_subtitles(self):
+        f = os.path.join(self.d, "x.sup")
+        # a second line joins the first (no palette of its own), a fade that sends only the text color, a picture
+        # that is never cleared
+        write_sup(f, [(1, True, 200), (2, True, None), (3, False, 0), (10, True, 200), (11, True, -180), (12, False, 0),
+                      (20, True, 235)])
+        with open(f, "rb") as fh:
+            data = fh.read()
+        self.assertEqual(P.cues(data), [(1.0, 3.0, ""), (10.0, 12.0, ""), (20.0, 25.0, "")])
+        self.assertEqual(P.cues(data[:-7]), P.cues(data), "a file that ends in the middle of a segment")
+        self.assertEqual(P.dim(data, [(1, 1, 1)] * 3), data, "nothing to darken: the same file")
+        half = P.dim(data, [(.5, .5, .5), (.5, .5, .5), (.5, 1, 1)])
+        self.assertEqual(len(half), len(data))
+        self.assertEqual([i for i in range(len(data)) if (data[i:i + 2] == b"PG") != (half[i:i + 2] == b"PG")], [])
+        self.assertEqual(P.cues(half), P.cues(data))
+        ys = [half[pals[0][0] + (1 if size == 5 else 6)] for _, _, _, pals in P._sets(half) for _, size in pals[:1]]
+        self.assertEqual(ys[:3], [16 + 92, 16 + 92, 16 + 82], "the fade's color is dimmed like the picture it belongs to")
+        y, cr, cb = P._times(235, 128, 128, (.5, 1, 1))     # white times a color = that color
+        self.assertLess(y, 235); self.assertLess(cr, 128); self.assertGreater(cb, 128)
+        early = [(0, False, 0), (12, True, 235), (4, True, 200), (5, False, 0), (14, False, 0)]      # 12 s sits early
+        write_sup(f, early)
+        with open(f, "rb") as fh:
+            data = fh.read()
+        self.assertEqual(P.cues(data), [(4.0, 5.0, ""), (12.0, 14.0, "")], "in the order of display")
+        out = P.dim(data, [(.5, .5, .5), (1, 1, 1)])
+        self.assertEqual([round(t) for t, shown, _, _ in P._sets(out)], [0, 4, 5, 12, 14])
+        first = out.index(b"PG", 1)
+        self.assertEqual(out[:first], data[:first]); self.assertEqual(len(out), len(data))
+        self.assertEqual([x != y for x, y in zip(out, data)].count(True), 1, "only the one text color of the 4 s picture")
+        # a picture repeated while it is on screen is no new picture; one that appears on an empty screen is.
+        # A color sent while the screen is empty belongs to the picture before, like every later change.
+        write_sup(f, [(1, True, 200), (2, True, 200, "again"), (3, False, 0), (4, True, 200, "again"), (5, False, -180),
+                      (6, True, None), (7, False, 0)])
+        with open(f, "rb") as fh:
+            data = fh.read()
+        self.assertEqual(P.cues(data), [(1.0, 3.0, ""), (4.0, 5.0, "")])
+        out = P.dim(data, [(.5, .5, .5), (.25, .25, .25)])
+        ys = [out[pals[0][0] + (1 if size == 5 else 6)] for _, _, _, pals in P._sets(out) for _, size in pals[:1]]
+        self.assertEqual(ys, [16 + 92, 16 + 92, 16 + 46, 16 + 41])
+        with self.assertRaises(ValueError):
+            P.cues(b"not a subtitle at all")
+
+    def test_35_pictures_take_over_from_a_text_file_that_is_gone(self):
+        self.cfg.update(pictureSubtitles=True, outputMode="external")
+        v = self.pic_video(lang="tur", tr=True)
+        self.run_(v)
+        old = os.path.splitext(v)[0] + ".tr.dimmed.srt"
+        self.assertTrue(os.path.exists(old)); self.assertEqual(len(subs(v)), 1, "the text file was dimmed, as a file")
+        os.remove(os.path.splitext(v)[0] + ".tr.srt")       # Bazarr took the text subtitle away again
+        res = self.run_(v)
+        self.assertTrue(res.remuxed, "pictures go into the video, whatever the output setting says")
+        self.assertEqual([tg(x).get("dimmarr") for x in subs(v)], [None, "1"])
+        self.assertFalse(os.path.exists(old), "never two dimmed subtitles for a language")
 
     def test_36_tracks_keep_their_place_in_the_file(self):
         # a player reads a file front to back: a line stored far behind its moment is shown late or not at all

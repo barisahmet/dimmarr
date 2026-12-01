@@ -654,6 +654,7 @@ class App:
         cfg = dict(self.cfg.data)
         cfg["subtitleFolders"] = self.subtitle_folders()
         seen, indexed, queued = set(), 0, 0
+        rules = engine.emb_rules(cfg)
         walked = {}                    # root -> (videos found, traversal errors)
         prev_low = getattr(engine._tl, "low", False)
         engine._tl.low = True
@@ -666,14 +667,16 @@ class App:
                 known = self.db.file(video)
                 info = (known or {}).get("info") or {}
                 replaced = False
-                if not known or known["vsig"] != vs or "embLangs" not in info:
+                if not known or known["vsig"] != vs or "embLangs" not in info or \
+                        info.get("embFor", rules[:2] + [False]) != rules:      # (entries from before 0.3: no pictures)
                     try:
                         pr = engine.probe(video)
                         v = engine.video_stream(pr)
                         replaced = bool(known) and known["vsig"] != vs and info.get("ownSig") != vs
                         info = {"video": engine.video_label(v), "duration": float(pr["format"].get("duration") or 0),
                                 "ownSig": info.get("ownSig") if info.get("ownSig") == vs else None,
-                                "embLangs": engine.emb_langs(pr, cfg)}
+                                "noRewrite": info.get("noRewrite") if info.get("noRewrite") == vs else None,
+                                "embLangs": engine.emb_langs(video, pr, cfg), "embFor": rules}
                         indexed += 1
                     except Exception as e:
                         slog.warning("Cannot read %s: %s", video, e)
@@ -683,7 +686,7 @@ class App:
                        if not x["ours"] and (x["lang"] or cfg["includeUndetermined"]) and not (x["forced"] and cfg["skipForced"])}
                 langs = sorted(set(info.get("embLangs") or []) | {l or "und" for l in ext} |
                                set(self.db.backups(video)))     # originals Dimmarr replaced inside the video
-                if not known or known["vsig"] != vs or known["langs"] != langs:
+                if not known or known["vsig"] != vs or known["langs"] != langs or known["info"] != info:
                     self.db.put_file(video, vs, info, langs)
                 if not cfg["autoProcessNew"]:
                     continue

@@ -29,6 +29,7 @@ SECTIONS = [
         S("skipForced", "bool", "Skip Forced Subtitles", True),
         S("preferNonHI", "bool", "Prefer Regular over SDH", True),
         S("includeUndetermined", "bool", "Dim Tracks Without a Language", False, advanced=True),
+        S("pictureSubtitles", "bool", "Dim Picture Subtitles (PGS)", False),
         S("outputMode", "select", "Output for New Downloads", "external",
           options=[["external", "External file (next to the video)"], ["overwrite", "Overwrite original (with backup)"],
                    ["embedded", "Embedded track (inside the MKV)"]]),

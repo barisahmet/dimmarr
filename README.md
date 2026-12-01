@@ -182,7 +182,11 @@ With a graphics card (NVIDIA, or Intel/AMD through VAAPI) Dimmarr reads every fr
 minute for a 4K movie. It picks the card up by itself once the container can see it.
 
 **What about PGS or VobSub subtitles?**
-Those are pictures of text, not text, so there's nothing to recolor. Dimmarr skips them.
+Those are pictures of text, not text. For PGS, the kind on Blu-ray discs, Dimmarr can darken the colors every
+picture is drawn with, by the same amount it would dim a line of text. It's off by default (Settings → Subtitles
+→ Dim Picture Subtitles), it only happens for a language that has no text subtitle, and the result is always a
+track inside the MKV, because media servers don't read picture subtitles from a separate file. VobSub, the DVD
+kind, is skipped.
 
 **The subtitle timing is a little off. Does that matter?**
 The colors follow the timing in the subtitle file. If Bazarr syncs subtitles for you, Dimmarr always works on
