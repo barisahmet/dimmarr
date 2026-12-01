@@ -46,6 +46,7 @@ class App:
         self._notes_timer = None
         self.update_info = None
         self.cfg.listeners.append(self._on_settings)
+        self._others_pass = threading.Lock()
         self._lock_fd = None
 
     # ------------------------------------------------------------ lifecycle
@@ -92,6 +93,8 @@ class App:
         if any(c.startswith("connections.") for c in changed):
             self._items.clear()
             threading.Thread(target=self.test_all_connections, daemon=True).start()
+        if "connections.plex.others" in changed:
+            threading.Thread(target=self.keep_originals_everywhere, daemon=True).start()
         self.wake.set()
 
     # ------------------------------------------------------------ tasks
@@ -400,7 +403,7 @@ class App:
             if p and self.cfg.conn("plex")["select"] != "never":
                 try:
                     prev_lang = p.selected_language(path)
-                    if self.cfg.conn("plex").get("allUsers"):
+                    if self.cfg.conn("plex").get("others") == "dimmed":
                         for name, tok in p.user_tokens().items():
                             try:
                                 lang = p.selected_language(path, tok)
@@ -478,16 +481,16 @@ class App:
             if pc["refresh"]:
                 p.refresh(path)
                 plog.debug("Refresh requested: %s", path)
-            if pc["select"] == "never":
-                return
-            if pc["select"] != "same_language" or prev_lang:
+            if pc["select"] != "never" and (pc["select"] != "same_language" or prev_lang):
                 got = p.select_dimmed(path, targets, pc["select"], prev_lang, cfg["preferredLanguages"])
                 if got:
                     plog.info("Selected the dimmed %s subtitle: %s", L.name(got), path)
                 else:
                     plog.debug("Selection unchanged: %s", path)
-            # the people the server is shared with: only the language they had selected, never subtitles "on"
-            for name, (tok, lang) in (others or {}).items():
+            if pc.get("others") == "original":
+                self._keep_originals(p, path, cfg, new=list(targets), attempts=6)
+            # or to the dimmed one: only the language they had selected, never subtitles "on"
+            for name, (tok, lang) in (others or {}).items() if pc.get("others") == "dimmed" else ():
                 if lang not in targets:
                     continue
                 try:
@@ -497,6 +500,58 @@ class App:
                     plog.debug("selection for %s: %s", name, friendly(e))
         except Exception as e:
             plog.warning("After processing %s: %s", path, friendly(e))
+
+    @staticmethod
+    def _dimmed_stream(cfg):
+        """tells Dimmarr's subtitles apart in Plex's list of a video's subtitles: stream -> True, False, or None
+        when Plex does not say enough (a file next to the video without its name)"""
+        ends = tuple(f".{cfg['externalSuffix'].lower()}{ext}" for ext in engine.SUB_EXTS)     # Movie.en.dimmed.srt
+        titles = set(cfg["legacyTitles"])
+        def is_dimmed(s):
+            if s.get("key"):                           # a file next to the video
+                name = os.path.basename(s.get("file") or "").lower()
+                return name.endswith(ends) if name else None
+            lang = L.normalize(s.get("languageCode"))
+            return bool(s.get("title")) and (s["title"] in titles or (lang and s["title"] == engine.render_title(cfg, lang)))
+        return is_dimmed
+
+    def _keep_originals(self, p, path, cfg, new=(), attempts=1):
+        """the people the server is shared with go back to the original where Plex has them on a dimmed subtitle"""
+        moved = 0
+        for name, tok in p.user_tokens().items():
+            try:
+                lang = p.keep_original(path, self._dimmed_stream(cfg), tok, new, attempts)
+                if lang:
+                    moved += 1
+                    plog.info("Back to the original %s subtitle for %s: %s", L.name(lang), name, path)
+            except Exception as e:
+                plog.debug("selection for %s: %s", name, friendly(e))
+        return moved
+
+    def keep_originals_everywhere(self):
+        """once over the library when 'Keep them on the original subtitle' is chosen: videos that were dimmed
+        before have the dimmed subtitle selected for some of the people the server is shared with"""
+        def wanted():
+            p = self.plex()
+            return p if p and self.cfg.conn("plex").get("others") == "original" and not self.stop.is_set() else None
+        if not wanted() or not self._others_pass.acquire(blocking=False):      # one pass at a time
+            return
+        try:
+            paths = [r[0] for r in self.db.q("select distinct path from tracks where status = 'done' order by path")]
+            plog.info("Checking the subtitle choice of the people you share with for %d dimmed videos", len(paths))
+            moved = 0
+            for path in paths:
+                p = wanted()
+                if not p:
+                    return                 # switched off again, or shutting down
+                try:
+                    moved += self._keep_originals(p, path, dict(self.cfg.data))
+                except Exception as e:
+                    plog.warning("Subtitle choices could not be checked: %s", friendly(e))
+                    return
+            plog.info("Subtitle choices checked: %d moved back to the original", moved)
+        finally:
+            self._others_pass.release()
 
     # ------------------------------------------------------------ scan / mass apply
     def roots(self):

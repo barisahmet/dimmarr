@@ -303,11 +303,21 @@ DOCS = {
     "notify.onHealth": ("Tell me when a connection breaks or comes back.",
         "For example when Sonarr can't be reached any more."),
     "notify.onUpdate": ("Tell me about new versions.", "Once per version."),
-    "plex.allUsers": ("Switch the subtitle for family and friends too.",
-        "Plex keeps a separate subtitle choice for every account. With this on, Dimmarr also switches the "
-        "accounts you share your server with to the dimmed subtitle, but only where someone had a subtitle in "
-        "that language selected. It never turns subtitles on for anyone.\n\n"
-        "To do this, Dimmarr asks plex.tv who your server is shared with, using your token."),
+    "plex.others": ("The subtitle choice of family and friends.",
+        "EXPERIMENTAL. This changes what other people see, and it has only been tried on one server so far. "
+        "Look at one or two videos from a shared account after you turn it on.\n\n"
+        "Plex keeps a separate subtitle choice for every account. The setting above is about your own account; "
+        "this one is about the accounts you share your server with.\n\n"
+        "• Leave their subtitle choice alone: Dimmarr doesn't touch it. Plex decides which of the two subtitles "
+        "of a language they get.\n"
+        "• Keep them on the original subtitle: for people who watch in a bright room. Where Plex has picked the "
+        "dimmed subtitle for someone, Dimmarr moves them to the original in the same language. This needs an "
+        "original to go back to, so it doesn't fit the Overwrite output. When you choose this, Dimmarr goes "
+        "through the dimmed videos of your library once; after that it looks at every video it dims.\n"
+        "• Switch them to the dimmed subtitle too: only where someone had a subtitle in that language "
+        "selected.\n\n"
+        "Dimmarr never turns subtitles on for anyone, and it never changes the language. To do this, it asks "
+        "plex.tv who your server is shared with, using your token."),
     "sonarr.apiKey": ("Sonarr's API key.", "You'll find it in Sonarr under Settings → General → Security."),
     "radarr.apiKey": ("Radarr's API key.", "You'll find it in Radarr under Settings → General → Security."),
     "bazarr.apiKey": ("Bazarr's API key.", "You'll find it in Bazarr under Settings → General → Security."),

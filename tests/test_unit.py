@@ -627,6 +627,71 @@ class Connections(unittest.TestCase):
         self.assertEqual(p.select_dimmed("/v", {"tr": R["tr"]}, "same_language", "tr", [], attempts=1, wait=0, token="friend"), "tr")
         self.assertEqual(calls[-1], ("PUT", "/library/parts/20", {"subtitleStreamID": "2", "allParts": 1}, "friend"))
 
+    def test_people_i_share_with_stay_on_the_original(self):
+        from dimmarr.app import App
+        c = cfg(legacyTitles=["Renkli"], trackTitle="{language} Dimmed")
+        is_dimmed = App._dimmed_stream(c)
+        orig_file = {"id": "1", "key": "/library/streams/1", "file": "/m/X/X.tr.srt", "languageCode": "tur"}
+        dim_file = {"id": "2", "key": "/library/streams/2", "file": "/m/X/X.tr.dimmed.srt", "languageCode": "tur"}
+        nameless = {"id": "3", "key": "/library/streams/3", "languageCode": "tur"}
+        orig_track = {"id": "4", "index": "3", "languageCode": "tur", "title": "Turkish"}
+        sdh_track = {"id": "5", "index": "4", "languageCode": "tur", "title": "SDH", "hearingImpaired": "1"}
+        dim_track = {"id": "6", "index": "5", "languageCode": "tur", "title": "Turkish Dimmed"}
+        old_track = {"id": "7", "index": "6", "languageCode": "tur", "title": "Renkli"}
+        self.assertEqual([is_dimmed(x) for x in (orig_file, dim_file, nameless, orig_track, dim_track, old_track)],
+                         [False, True, None, False, True, True])
+        self.assertFalse(App._dimmed_stream(cfg(externalSuffix="hdr"))({"key": "/k", "file": "/m/X/X.HDR.2160p.tr.srt"}),
+                         "the tag only counts where Dimmarr puts it: right before the ending")
+        p = I.Plex({"url": "http://x", "token": "t", "pathMappings": []})
+        calls = []
+        p.req = lambda m, path, token=None, **kw: calls.append((path, kw["subtitleStreamID"], token))
+        def seen(subs, selected):
+            p.item = lambda local, token=None: ("10", "20", [dict(x, selected="1") if x is selected else x for x in subs])
+            calls.clear()
+            return p.keep_original("/v", is_dimmed, "friend"), calls[:]
+        self.assertEqual(seen([orig_file, dim_file], dim_file), ("tr", [("/library/parts/20", "1", "friend")]))
+        self.assertEqual(seen([sdh_track, orig_track, dim_track], dim_track)[1][0][1], "4", "the regular one, not SDH")
+        self.assertEqual(seen([orig_track, old_track], old_track)[1][0][1], "4")
+        self.assertEqual(seen([orig_file, dim_file], orig_file), (None, []), "already on the original")
+        self.assertEqual(seen([orig_file, dim_file], None), (None, []), "subtitles off stay off")
+        self.assertEqual(seen([dim_file], dim_file), (None, []), "nothing to go back to (overwritten original)")
+        self.assertEqual(seen([nameless, dim_file], dim_file), (None, []), "Plex does not say which file it is: left alone")
+        self.assertEqual(seen([orig_file, dim_file, {"id": "9", "languageCode": "eng", "title": "English Dimmed"}],
+                              dim_file)[1][0][1], "1", "never another language")
+        self.assertEqual(seen([{"id": "8", "index": "9", "title": "Renkli"}, {"id": "9", "index": "8"}],
+                              None)[0], None)
+        p.item = lambda local, token=None: ("10", "20", [{"id": "8", "index": "9", "title": "Renkli", "selected": "1"},
+                                                        {"id": "9", "index": "8", "title": "something"}])
+        self.assertIsNone(p.keep_original("/v", is_dimmed, "friend"), "no language: never guessed")
+        self.assertEqual(calls, [])
+        # right after dimming, Plex may still show the old list: an English dimmed subtitle from before is not
+        # the Turkish one that was just written
+        eng = {"id": "9", "languageCode": "eng", "title": "English Dimmed", "selected": "1"}
+        p.item = lambda local, token=None: ("10", "20", [orig_file, eng])
+        self.assertIsNone(p.keep_original("/v", is_dimmed, "friend", new=["tr"], attempts=2, wait=0))
+        self.assertEqual(calls, [], "waited for the Turkish one instead of deciding on the old list")
+        p.item = lambda local, token=None: None
+        self.assertIsNone(p.keep_original("/v", is_dimmed, "friend"), "an account that cannot see the library")
+        # the on/off switch of 0.2 and 0.3 becomes the new choice
+        d = tempfile.mkdtemp()
+        try:
+            f = os.path.join(d, "c.json")
+            with open(f, "w") as fh:
+                json.dump({"connections": {"plex": {"allUsers": True, "token": "t"}}}, fh)
+            self.assertEqual(C.Config(f).conn("plex")["others"], "dimmed")
+            with open(f) as fh:
+                self.assertNotIn("allUsers", json.load(fh)["connections"]["plex"])
+            with open(f) as fh:
+                keep = json.load(fh)
+            keep["connections"]["plex"] = {"allUsers": False}
+            with open(f, "w") as fh:
+                json.dump(keep, fh)
+            self.assertEqual(C.Config(f).conn("plex")["others"], "leave")
+            with open(f) as fh:
+                self.assertNotIn("allUsers", json.load(fh)["connections"]["plex"])
+        finally:
+            shutil.rmtree(d)
+
     def test_stream_matching_and_delete_events(self):
         from dimmarr.integrations import Plex, Arr
         ext = {"file": "/movies/X/X.tr.dimmed.srt", "languageCode": "tur"}

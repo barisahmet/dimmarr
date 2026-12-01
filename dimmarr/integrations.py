@@ -437,6 +437,36 @@ class Plex:
             return target
         return None
 
+    def keep_original(self, local, is_dimmed, token, new=(), attempts=1, wait=10):
+        """for another account: where its selected subtitle is a dimmed one, select the original in that language.
+        is_dimmed(stream) -> True, False, or None when Plex does not say enough to tell. Returns the language
+        that was moved back, else None. new: languages that were dimmed a moment ago; waits (attempts) until
+        Plex lists a dimmed subtitle for each of them."""
+        for n in range(attempts):
+            if n:
+                time.sleep(wait)
+            it = self.item(local, token)
+            if not it:
+                return None                # an account that cannot see this library
+            _, part, subs = it
+            there = {L.normalize(s.get("languageCode")) for s in subs if is_dimmed(s)}
+            if not set(new) <= there:
+                continue                   # Plex has not read the new subtitle yet
+            sel = next((s for s in subs if s.get("selected") == "1"), None)
+            lang = L.normalize(sel.get("languageCode")) if sel else None
+            if not lang or not is_dimmed(sel):
+                return None                # subtitles off (never turned on for anyone), or not on a dimmed one
+            same = [s for s in subs if L.normalize(s.get("languageCode")) == lang and s.get("forced") != "1"]
+            if any(is_dimmed(s) is None for s in same):
+                return None                # cannot tell the two apart: better left alone
+            orig = [s for s in same if not is_dimmed(s)]
+            if not orig:
+                return None                # no original to go back to (it was overwritten)
+            best = min(orig, key=lambda s: s.get("hearingImpaired") == "1")
+            self.req("PUT", f"/library/parts/{part}", token, subtitleStreamID=best.get("id"))    # this file only
+            return lang
+        return None
+
     def busy(self):
         x = self.req("GET", "/activities")
         return any(a.get("type", "").startswith(("media.", "library.")) for a in x.findall("Activity"))

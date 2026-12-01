@@ -36,7 +36,7 @@ every subtitle Bazarr downloads later, gets dimmed by itself. For the library yo
   dark HDR scene counts as dark and a bright one as bright.
 - **It gets along with Plex, Jellyfin and Emby.** It tells your media server about the change, waits while the
   server is busy, and never touches a file someone is watching. In Plex it also switches your subtitle to the
-  dimmed one, for the people you share with too if you like.
+  dimmed one, and it can keep the people you share with on the original (experimental).
 - **It runs on small machines.** No graphics card needed. Work on your existing library runs in the background
   at the lowest priority, so nobody's stream stutters, and a new download always goes first. If there is a
   graphics card, Dimmarr uses it: a two-hour 4K movie is then measured in about a minute (NVIDIA; Intel and AMD

@@ -153,7 +153,9 @@ CONNECTIONS = {
         S("select", "select", "Select the Dimmed Subtitle", "auto",
           options=[["auto", "Automatically"], ["same_language", "Only if I had that language selected"],
                    ["never", "Never"]]),
-        S("allUsers", "bool", "Also for the People I Share With", False))},
+        S("others", "select", "People I Share With", "leave",
+          options=[["leave", "Leave their subtitle choice alone"], ["original", "Keep them on the original subtitle"],
+                   ["dimmed", "Switch them to the dimmed subtitle too"]], experimental=True))},
 }
 
 STYLE_KEYS = ["darkNits", "brightNits", "darkColor", "brightColor", "curve", "gamma", "bold", "keepItalics",
@@ -232,6 +234,10 @@ class Config:
                 elif k == "connections":
                     for ck, cv in v.items():
                         if ck in self.data["connections"]:
+                            if ck == "plex" and "allUsers" in cv:    # the on/off switch of 0.2 and 0.3
+                                if cv.pop("allUsers") and "others" not in cv:
+                                    cv["others"] = "dimmed"
+                                changed = True
                             self.data["connections"][ck].update(cv)
                 else:
                     self.data[k] = v
