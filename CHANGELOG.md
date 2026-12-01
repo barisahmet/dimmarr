@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0
+## 0.3.1
 
 Experimental: Plex can keep the people you share your server with on the original subtitle while you get the dimmed one.
 
