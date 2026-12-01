@@ -151,8 +151,9 @@ DOCS = {
         "Pick a gray you can still read comfortably on your screen. Darker is easier on the eyes in a dark room "
         "and harder to read. The preview below shows the whole range.\n\n"
         "It is always a gray: dimming changes how bright a line is, not its color."),
-    "brightColor": ("The color of a line in bright scenes.",
-        "With white, bright scenes look exactly as they did before Dimmarr."),
+    "brightColor": ("The gray, or white, a line gets in bright scenes.",
+        "With white, bright scenes look exactly as they did before Dimmarr. Like the darkest color it is always "
+        "a gray: dimming changes how bright a line is, not its color."),
     "curve": ("How the color goes from darkest to brightest.",
         "• Logarithmic follows the way eyes see brightness. This is the one to use.\n"
         "• Linear spreads the colors evenly in nits, which leaves most lines either dark or bright.\n"

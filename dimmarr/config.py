@@ -56,7 +56,7 @@ SECTIONS = [
         S("darkNits", "number", "Dark Scene", 0.15, min=0.01, max=100, step=0.01, unit="nits"),
         S("brightNits", "number", "Bright Scene", 8.0, min=0.1, max=1000, step=0.1, unit="nits"),
         S("darkColor", "color", "Darkest Color", "#484848", mono=True),
-        S("brightColor", "color", "Brightest Color", "#FFFFFF"),
+        S("brightColor", "color", "Brightest Color", "#FFFFFF", mono=True),
         S("curve", "select", "Curve", "log",
           options=[["log", "Logarithmic (how eyes see brightness)"], ["linear", "Linear"], ["gamma", "Gamma"]]),
         S("gamma", "number", "Gamma", 1.0, showIf={"curve": "gamma"}, min=0.2, max=5, step=0.1, advanced=True),
@@ -243,7 +243,7 @@ class Config:
                             self.data["connections"][ck].update(cv)
                 else:
                     self.data[k] = v
-        for f in _fields().values():        # a darkest color with a tint, saved before 0.3.1, becomes its gray
+        for f in _fields().values():        # a color with a tint, saved before 0.3.1, becomes its gray
             if f.get("mono") and coerce(f, self.data[f["key"]]) != self.data[f["key"]]:
                 self.data[f["key"]] = coerce(f, self.data[f["key"]]); changed = True
         if not self.data.get("apiKey"):

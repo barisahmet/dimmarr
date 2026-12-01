@@ -229,8 +229,8 @@ class Config(unittest.TestCase):
         ch = c.update({"workers": "99", "port": 0, "darkColor": "#aabbcc", "preferredLanguages": "tr, es"}, W.hash_password)
         self.assertEqual((c["workers"], c["port"], c["darkColor"], c["preferredLanguages"]), (8, 1, "#CCCCCC", ["tr", "es"]),
                          "the darkest color is a gray: a tint is dropped, the brightness kept")
-        c.update({"brightColor": "#ffeeaa"}, W.hash_password)
-        self.assertEqual(c["brightColor"], "#FFEEAA", "the brightest color may have one")
+        c.update({"brightColor": "#eeddaa"}, W.hash_password)
+        self.assertEqual(c["brightColor"], "#EEEEEE", "and so is the brightest")
         self.assertEqual(set(ch), {"workers", "port", "darkColor", "preferredLanguages"})
         c.update({"username": "me", "password": "pw", "authMethod": "forms"}, W.hash_password)
         self.assertTrue(W.check_password("pw", c["passwordHash"])); self.assertFalse(W.check_password("x", c["passwordHash"]))
