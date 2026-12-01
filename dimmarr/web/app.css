@@ -100,6 +100,10 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .color-input { display: flex; gap: 8px; align-items: center; }
 .color-input input[type=color] { width: 44px; height: 34px; border: 1px solid var(--border); border-radius: 5px; background: var(--input); padding: 2px; cursor: pointer; }
 .color-input input[type=text] { width: 110px; }
+.scene-row { padding-top: 0; }
+.scene { position: relative; width: 100%; max-width: 560px; aspect-ratio: 960 / 410; background: #000 center / cover no-repeat; border-radius: 6px; overflow: hidden; }
+.scene-sub { position: absolute; left: 0; right: 0; bottom: 9%; text-align: center; font-size: clamp(13px, 2.4vw, 21px); text-shadow: -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 0 3px #000; }
+.scene-warn { margin: 8px 0 0; padding: 8px 12px; }
 .color-input .swatch { width: 44px; height: 34px; border: 1px solid var(--border); border-radius: 5px; flex: none; }
 .color-input input[type=range] { width: 220px; max-width: 40vw; accent-color: var(--accent); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 5px; min-height: 36px; background: var(--input); border: 1px solid var(--border); border-radius: 5px; align-items: center; }

@@ -8,7 +8,7 @@ After a change to the Dimming settings, Dimmarr offers to update the subtitles i
 
 Fixed: without a graphics card, the lines in the last seconds of a video could get the color of the scene before.
 
-The darkest color is picked with a slider and is always a gray.
+The darkest color is picked with a slider and is always a gray; both colors show a live preview on a dark and a bright scene, and warn when they are too dark to read.
 
 ## 0.3.0
 

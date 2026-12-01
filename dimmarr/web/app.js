@@ -947,6 +947,29 @@ function colorFor(n, v) {
   const [l, lo, hi] = levelFor(n, v), t = hi === lo ? 1 : (l - lo) / (hi - lo), d = rgb(v.darkColor), b = rgb(v.brightColor);
   return "#" + d.map((x, i) => Math.round(x + t * (b[i] - x)).toString(16).padStart(2, "0")).join("").toUpperCase();
 }
+// a dark and a bright scene with a line in the chosen color: follows the slider while it is dragged
+const SCENES = { darkColor: ["preview-dark.jpg", "A line in a dark scene looks like this."],
+                 brightColor: ["preview-bright.jpg", "A line in a bright scene looks like this."] };
+function colorWarning(key, v) {
+  const lv = hx => Math.max(...rgb(hx)), d = lv(v.darkColor), b = lv(v.brightColor);
+  if (key === "darkColor") return d < 48 ? "This is very dark. On many screens the lines will be hard to read, above all when the room isn't completely dark." : "";
+  if (b <= d) return "The brightest color is darker than the darkest one: lines would get darker as the scene gets brighter.";
+  return b < 128 ? "This is dark for a bright scene. Lines will be hard to read in daylight shots." : "";
+}
+function sceneRow(key, vals) {
+  const [img, text] = SCENES[key];
+  return h(`<div class="form-row scene-row" data-scene="${key}"><label></label><div class="fv">
+    <div class="scene" style="background-image:url('${BASE}/static/${img}')"><span class="scene-sub">${esc(text)}</span></div>
+    <div class="alert warning scene-warn" hidden>${icon("alert")}<div></div></div>
+    <div class="help">${key === "darkColor" ? "On a TV in a dark room the line looks brighter than on this page. " : ""}Picture: Sintel, © Blender Foundation, CC BY 3.0.</div></div></div>`);
+}
+function updateScenes(c, vals) {
+  for (const row of $$(".scene-row", c)) {
+    const key = row.dataset.scene, sub = $(".scene-sub", row), warn = $(".scene-warn", row), msg = colorWarning(key, vals);
+    sub.style.color = vals[key]; sub.style.fontWeight = vals.bold ? 700 : 400;
+    warn.hidden = !msg; $("div", warn).textContent = msg;
+  }
+}
 function dimmingDemo(vals) {
   const samples = [[0.05, "Pitch black corridor"], [0.15, "Night, one lamp"], [0.5, "Dim room"], [2, "Evening interior"], [8, "Daylight interior"], [50, "Bright exterior"]];
   return `<div class="card"><h3>Preview</h3><div style="background:#0b0b0f;border-radius:6px;padding:14px 18px">${samples.map(([n, t]) =>
@@ -993,11 +1016,13 @@ route(/^\/settings\/(media|subtitles|dimming|processing|general|ui)$/, async (m,
       const row = formRow(f, fieldInput(f, vals[f.key], v => {
         vals[f.key] = v; dirty[f.key] = v; $("#tbSave").disabled = false;
         if (sec.fields.some(x => x.showIf && Object.keys(x.showIf).includes(f.key)) || ["outputFormat"].includes(f.key)) draw();
-        if (sec.id === "dimming") { const d = $("#dimDemo", c); if (d) d.innerHTML = dimmingDemo(vals); }
+        if (sec.id === "dimming") { const d = $("#dimDemo", c); if (d) d.innerHTML = dimmingDemo(vals); updateScenes(c, vals); }
       }), f.advanced ? "adv" : "");
       fs.appendChild(row);
+      if (SCENES[f.key]) fs.appendChild(sceneRow(f.key, vals));
     }
     c.appendChild(fs);
+    updateScenes(c, vals);
     if (sec.id === "dimming") c.appendChild(h(`<div id="dimDemo">${dimmingDemo(vals)}</div>`));
     if (sec.id === "subtitles") c.appendChild(h(`<div class="alert info">${icon("info")}<div>Text subtitles are dimmed line by line: SRT, ASS, WebVTT and MP4 text, as a file or inside the video. The picture subtitles of Blu-ray discs (PGS) can be darkened too (experimental), see Dim Picture Subtitles below. DVD subtitles (VobSub) can't.</div></div>`));
     if (sec.id === "general") c.appendChild(h(`<div class="alert info">${icon("info")}<div>Bind Address, Port and URL Base take effect after a restart (System → Status → Restart).</div></div>`));

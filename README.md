@@ -255,8 +255,9 @@ everything Dimmarr added.
 
 ## Credits
 
-The demo uses [Sintel](https://durian.blender.org/), © copyright Blender Foundation | durian.blender.org, licensed
-under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), with the English subtitles from the official
+The demo and the two preview pictures on the Dimming settings page use [Sintel](https://durian.blender.org/),
+© copyright Blender Foundation | durian.blender.org, licensed under
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), with the English subtitles from the official
 release. The screenshots show a demo library named after the Blender open movies; the one real
 poster and the preview are from [Tears of Steel](https://mango.blender.org/), © Blender Foundation |
 mango.blender.org, also CC BY 3.0. The clips are shortened and have subtitles drawn on them. The subtitle colors and brightness values you
