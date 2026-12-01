@@ -519,7 +519,8 @@ def refine(video, v, cfg, state_dir, luma, cues, kind):
     modes = measure_modes(cfg, v)
     at_once = max(1, int(cfg.get("decoders", 1))) if modes[0] != "cpu" else 1
     decoded = 0.0
-    for _ in range(3):                  # real samples can show a jump the key frames hid: look again, briefly
+    for _ in range(20):                 # real samples can show a jump the key frames hid: look again until
+                                        # nothing new turns up, so that a second run finds nothing to do
         todo = _uncovered(_merge(_jumpy(cues, t0, step, ys, kind, cfg), REFINE_JOIN), done)
         if not todo:
             break

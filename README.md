@@ -34,11 +34,27 @@ every subtitle Bazarr downloads later, gets dimmed by itself. For the library yo
   subtitle, that's one setting. Overwriting keeps a backup, and **Undo Dimming** puts everything back.
 - **It understands HDR.** Brightness is measured in real light (nits) for SDR, HDR10, HLG and Dolby Vision, so a
   dark HDR scene counts as dark and a bright one as bright.
-- **It gets along with Plex.** It tells Plex about the change, switches your subtitle to the dimmed one, waits
-  while Plex is busy, and never touches a file someone is watching.
+- **It gets along with Plex, Jellyfin and Emby.** It tells your media server about the change, waits while the
+  server is busy, and never touches a file someone is watching. In Plex it also switches your subtitle to the
+  dimmed one, for the people you share with too if you like.
 - **It runs on small machines.** No graphics card needed. Work on your existing library runs in the background
-  at the lowest priority, so nobody's stream stutters, and a new download always goes first. With an NVIDIA card
-  a two-hour 4K movie is measured in about a minute.
+  at the lowest priority, so nobody's stream stutters, and a new download always goes first. If there is a
+  graphics card (NVIDIA, Intel or AMD), Dimmarr uses it: a two-hour 4K movie is then measured in about a minute.
+- **It tells you when something's wrong.** A message on Discord, ntfy or your own webhook when a file fails or a
+  connection breaks.
+
+## A look around
+
+<p align="center"><img src="docs/ui-library.jpg" alt="The Movies page: posters with a bar that shows how much of each movie is dimmed" width="820"></p>
+
+Every file has a preview that draws the brightness of the whole movie, the two levels where dimming starts and
+ends, and every subtitle line in the color it gets:
+
+<p align="center"><img src="docs/ui-preview.jpg" alt="The preview of a movie: a brightness curve over time, with the subtitle lines below it in their colors" width="820"></p>
+
+And you choose how dark is dark. The preview at the bottom follows your settings as you change them:
+
+<p align="center"><img src="docs/ui-dimming.jpg" alt="The Dimming settings with a live preview of the colors for six scene brightness levels" width="820"></p>
 
 ## Install
 
@@ -71,7 +87,7 @@ services:
     #           count: all
     #           capabilities: [gpu]
 
-    # Intel / AMD (optional): then choose VAAPI in Settings → Processing
+    # Intel / AMD graphics (optional, much faster)
     # devices:
     #   - /dev/dri:/dev/dri
 ```
@@ -106,8 +122,8 @@ It takes about five minutes.
    moment they arrive.
 2. **Connect Bazarr.** URL and API key again. From then on, every subtitle Bazarr downloads is dimmed about a
    minute later. You don't have to change anything in Bazarr.
-3. **Connect Plex** if you use it. With the URL and your token, Plex shows the dimmed subtitle right away and
-   switches to it for you.
+3. **Connect Plex, Jellyfin or Emby** if you use one. Your media server then shows the dimmed subtitle without
+   waiting for its next library scan, and Plex switches to it for you.
 4. **Choose your languages** (Settings → Subtitles) and where the dimmed subtitle should go.
 5. **Run Mass Apply** once, for everything you already have.
 
@@ -119,9 +135,10 @@ Every setting has a line that says what it's for. The **?** next to it tells you
 ## How it works
 
 1. Dimmarr goes through the video once and notes how bright the picture is. With a graphics card it looks at
-   four frames of every second; without one it looks at the key frames, the full pictures a video stores every
-   few seconds, which is about ten times less work. This is the slow part, and it only happens once per video;
-   the result is a few kilobytes in `config/luma`.
+   four frames of every second. Without one it looks at the key frames, the full pictures a video stores every
+   few seconds, and then more closely only where a subtitle line sits at a jump between dark and bright. This
+   is the slow part, and it only happens once per video; the result is a few kilobytes in `config/luma`, and it
+   stays with the video when Sonarr or Radarr rename it.
 2. For each subtitle line, it takes the brightness of the scene while that line is on screen, in nits.
 3. A scene at **0.15 nits** or darker gets the darkest color (`#484848`). A scene at **8 nits** or brighter gets
    white. In between, the color follows the way eyes see brightness. Lines right after each other can't jump
@@ -155,10 +172,14 @@ Any player that respects colors in SRT subtitles. Plex, Kodi, VLC and mpv do. If
 format to ASS in Settings → Subtitles.
 
 **Do I need a graphics card?**
-No. Without one, Dimmarr measures from a video's key frames, which takes a few minutes per movie on a decent
-processor and longer on a small NAS. It does that at low priority and with half of your cores at most. With an
-NVIDIA card (or Intel/AMD graphics through VAAPI) it reads every frame instead, and a two-hour 4K movie still
-takes only about a minute.
+No. Without one, Dimmarr works from a video's key frames and takes a closer look only where it matters. On a
+desktop-class processor that's about seven minutes for a two-hour 4K movie and much less for 1080p; a small NAS
+needs longer. It runs at low priority, on half of your cores at most. If a first run over a big library takes
+too long, choose *Quick* under Settings → Processing: key frames only, three times faster, and a few lines in a
+hundred end up a shade off.
+
+With a graphics card (NVIDIA, or Intel/AMD through VAAPI) Dimmarr reads every frame and still needs only about a
+minute for a 4K movie. It picks the card up by itself once the container can see it.
 
 **What about PGS or VobSub subtitles?**
 Those are pictures of text, not text, so there's nothing to recolor. Dimmarr skips them.
@@ -174,8 +195,9 @@ An upgraded video is measured and dimmed again. Backups follow renames, and when
 goes too.
 
 **Does it work with Jellyfin or Emby?**
-The dimmed subtitles are ordinary tracks and files, so any player and server can use them. The extras in the
-Plex connection (refreshing, selecting the subtitle, waiting while Plex is busy) are for Plex only.
+Yes. Connect them like Plex and Dimmarr tells them about changed files, waits while they're busy and leaves
+files alone that are being played. Switching your subtitle choice to the dimmed one is the only part that is
+Plex-only; Jellyfin and Emby pick subtitles by your language settings.
 
 **MP4, AVI and friends?**
 They work, with an external file. Only MKV can take a new track inside the video.
@@ -227,7 +249,9 @@ everything Dimmarr added.
 
 The demo uses [Sintel](https://durian.blender.org/), © copyright Blender Foundation | durian.blender.org, licensed
 under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), with the English subtitles from the official
-release. The clips are shortened and have subtitles drawn on them. The subtitle colors and brightness values you
+release. The screenshots show a demo library named after the Blender open movies; the one real
+poster and the preview are from [Tears of Steel](https://mango.blender.org/), © Blender Foundation |
+mango.blender.org, also CC BY 3.0. The clips are shortened and have subtitles drawn on them. The subtitle colors and brightness values you
 see are Dimmarr's real output with the default settings.
 
 ## License

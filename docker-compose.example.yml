@@ -23,6 +23,6 @@ services:
     #           count: all
     #           capabilities: [gpu]
 
-    # Intel / AMD (optional): then choose VAAPI in Settings → Processing
+    # Intel / AMD graphics (optional, much faster)
     # devices:
     #   - /dev/dri:/dev/dri
