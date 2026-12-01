@@ -493,7 +493,7 @@ class Engine(unittest.TestCase):
         finally:
             E.PART_MIN_SECONDS = keep
         self.assertEqual(len(parts[2]), len(whole[2]))
-        self.assertEqual(len(whole[2]), 80, "20 seconds at 4 samples per second")
+        self.assertIn(len(whole[2]), (80, 81), "20 seconds at 4 samples per second (older ffmpeg adds the very last frame)")
         self.assertLess(max(abs(a - b) for a, b in zip(parts[2], whole[2])), 1.0)
         self.assertLess(whole[2][8], 30); self.assertGreater(whole[2][60], 200)      # black, then white
 
