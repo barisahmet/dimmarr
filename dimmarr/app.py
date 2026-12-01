@@ -4,7 +4,7 @@ import fcntl, json, logging, os, platform, re, shutil, subprocess, sys, threadin
 from . import __version__, engine, languages as L, logs
 from .config import Config
 from .db import DB
-from .integrations import Arr, Bazarr, Notifier, Plex, friendly
+from .integrations import Arr, Bazarr, MediaServer, Notifier, Plex, friendly
 
 log = logging.getLogger("dimmarr.app")
 qlog = logging.getLogger("dimmarr.queue")
@@ -134,6 +134,7 @@ class App:
     def connection(self, kind, conf=None):
         """client for a connected app; conf = settings that are being tested and not saved yet"""
         make = (lambda c: Arr(kind, c)) if kind in ("sonarr", "radarr") else \
+            (lambda c: MediaServer(kind, c)) if kind in ("jellyfin", "emby") else \
             {"bazarr": Bazarr, "plex": Plex, "notify": Notifier}[kind]
         if conf is not None:
             return make(conf)
@@ -192,7 +193,7 @@ class App:
         return ok, msg
 
     def test_all_connections(self):
-        for kind in ("sonarr", "radarr", "bazarr", "plex"):      # not the notifications: a test sends a message
+        for kind in ("sonarr", "radarr", "bazarr", "plex", "jellyfin", "emby"):      # not the notifications
             if self.cfg.conn(kind)["enabled"]:
                 ok, _ = self.test_connection(kind)
                 if ok and kind in ("sonarr", "radarr"):
@@ -257,15 +258,19 @@ class App:
     def plex(self):
         return self.connection("plex") if self.enabled("plex") else None
 
+    def media_servers(self):
+        """the connected media servers: Plex, Jellyfin, Emby"""
+        return [(k, self.connection(k)) for k in ("plex", "jellyfin", "emby") if self.enabled(k)]
+
     def playing(self):
+        """the videos that are being watched right now (asked at most every 30 s)"""
         if time.time() - self._playing[0] > 30:
             files = set()
-            p = self.plex()
-            if p:
+            for kind, srv in self.media_servers():
                 try:
-                    files = p.playing()
+                    files |= srv.playing()
                 except Exception as e:
-                    plog.debug("sessions: %s", e)
+                    plog.debug("%s sessions: %s", kind, e)
             self._playing = (time.time(), files)
         return self._playing[1]
 
@@ -309,7 +314,7 @@ class App:
             if not inside:
                 return False, f"outside active hours ({a}-{b})"
         if self.cfg["pauseWhilePlaying"] and self.playing():
-            return False, "something is playing in Plex"
+            return False, "someone is watching"
         return True, ""
 
     def downloads_waiting(self):
@@ -345,7 +350,7 @@ class App:
                     continue
                 remuxed = self._run_job(job)
                 self.running.pop(name, None)
-                if bulk and remuxed and self.cfg["waitForPlex"] and self.plex():
+                if bulk and remuxed and self.cfg["waitForPlex"] and self.media_servers():
                     self._wait_plex(name)
             except Exception:
                 qlog.error("Worker %s: unexpected error\n%s", name, traceback.format_exc())
@@ -353,22 +358,26 @@ class App:
                 time.sleep(5)
 
     def _wait_plex(self, name, sleep=time.sleep):
-        self.running[name] = {"waiting": "Plex is analysing the last file"}
+        """after a video was rewritten: wait until the media servers are done analysing it"""
+        servers = self.media_servers()
+        names = " and ".join(k.title() for k, _ in servers)
+        self.running[name] = {"waiting": f"{names} is analysing the last file"}
         sleep(60)
         waited, limit = 60, self.cfg["waitMax"] * 60
-        p = self.plex()
-        while waited < limit and not self.stop.is_set():
-            try:
-                if not p.busy():
-                    break
-            except Exception as e:
-                plog.debug("activities: %s", e)
-                break
+        def busy():
+            for kind, srv in servers:
+                try:
+                    if srv.busy():
+                        return True
+                except Exception as e:
+                    plog.debug("%s activities: %s", kind, e)
+            return False
+        while waited < limit and not self.stop.is_set() and busy():
             sleep(30); waited += 30
         if waited >= limit:
-            plog.info("Plex still busy after %d min, continuing", waited // 60)
+            plog.info("%s still busy after %d min, continuing", names, waited // 60)
         else:
-            plog.debug("Plex idle after %ds", waited)
+            plog.debug("%s idle after %ds", names, waited)
         self.running.pop(name, None)
         return waited
 
@@ -449,7 +458,18 @@ class App:
             if res.select and p:
                 threading.Thread(target=self._plex_after, args=(path, res.targets, prev_lang, cfg, others),
                                  daemon=True).start()
+            if res.select:
+                for kind in ("jellyfin", "emby"):
+                    if self.enabled(kind) and self.cfg.conn(kind)["refresh"]:
+                        threading.Thread(target=self._refresh_server, args=(kind, path), daemon=True).start()
             return res.remuxed
+
+    def _refresh_server(self, kind, path):
+        try:
+            self.connection(kind).refresh(path)
+            plog.debug("%s refresh requested: %s", kind.title(), path)
+        except Exception as e:
+            plog.warning("%s refresh of %s: %s", kind.title(), path, friendly(e))
 
     def _plex_after(self, path, targets, prev_lang, cfg, others=None):
         p = self.plex()

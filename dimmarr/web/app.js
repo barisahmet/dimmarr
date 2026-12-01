@@ -993,6 +993,8 @@ const CONN_INFO = {
   radarr: "Your movies with their posters. New movies are dimmed as soon as Radarr imports them.",
   bazarr: "Every subtitle Bazarr downloads is dimmed, wherever Bazarr saves it.",
   plex: "Plex shows the dimmed subtitle right away and switches to it for you. Dimmarr also waits while Plex is busy and never touches a file that is being played.",
+  jellyfin: "Jellyfin shows the dimmed subtitle within a minute. Dimmarr also waits while Jellyfin is busy and never touches a file that is being played.",
+  emby: "Emby shows the dimmed subtitle right away. Dimmarr also waits while Emby is busy and never touches a file that is being played.",
   notify: "A message on Discord, ntfy or your own webhook when a file fails, a connection breaks or a new version is out.",
 };
 route(/^\/settings\/connections$/, async (m, qs, gen) => {

@@ -244,6 +244,48 @@ class Bazarr:
         return None
 
 
+class MediaServer:
+    """Jellyfin and Emby (they share this part of their API): tell the server about a changed file, see what is
+    being played, see whether it is busy"""
+    def __init__(self, kind, conf):
+        self.kind, self.c = kind, conf
+        self.base = conf["url"].rstrip("/") + ("/emby" if kind == "emby" and not conf["url"].rstrip("/").endswith("/emby") else "")
+
+    def req(self, method, endpoint, body=None, **params):
+        key = self.c["apiKey"]
+        return http(method, f"{self.base}/{endpoint}", {"X-Emby-Token": key, "Authorization": f'MediaBrowser Token="{key}"'},
+                    params, body, verify=self.c.get("verifySsl", True), raw=method != "GET")
+
+    def test(self):
+        s = self.req("GET", "System/Info")
+        return f"{'Emby' if self.kind == 'emby' else 'Jellyfin'} {s.get('Version', '')} ({s.get('ServerName', '')})"
+
+    def refresh(self, local):
+        """Emby finds the item by its path and refreshes it at once. Jellyfin has no search by path; it is told
+        that the file changed and looks at it about a minute later (its own delay for file changes)."""
+        path = map_path(local, self.c["pathMappings"], to_local=False)
+        if self.kind == "emby":
+            items = (self.req("GET", "Items", Path=path, Recursive="true") or {}).get("Items") or []
+            if items:
+                self.req("POST", f"Items/{items[0]['Id']}/Refresh", Recursive="true", MetadataRefreshMode="Default",
+                         ImageRefreshMode="Default", ReplaceAllMetadata="false", ReplaceAllImages="false")
+                return "refreshed"
+        self.req("POST", "Library/Media/Updated", {"Updates": [{"Path": path, "UpdateType": "Modified"}]})
+        return "told"
+
+    def playing(self):
+        out = set()
+        for s in self.req("GET", "Sessions") or []:
+            p = (s.get("NowPlayingItem") or {}).get("Path")
+            if p:
+                out.add(map_path(p, self.c["pathMappings"]))
+        return out
+
+    def busy(self):
+        """is the server scanning or analysing (any of its scheduled tasks running)?"""
+        return any(t.get("State") == "Running" for t in self.req("GET", "ScheduledTasks", isHidden="false") or [])
+
+
 class Notifier:
     """messages to Discord, ntfy or any address that takes JSON"""
     def __init__(self, conf):

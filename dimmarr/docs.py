@@ -204,11 +204,12 @@ DOCS = {
     "lowPriority": ("Let everything else on the server go first.",
         "Bulk work only uses the processor and the disks when nothing else wants them, so a Plex stream is never "
         "slowed down. New downloads run at normal speed."),
-    "waitForPlex": ("Give Plex time to analyse a file before the next one.",
-        "When a video file is written again, Plex analyses it again: loudness, intro and credits, thumbnails. "
-        "That is heavy work. Bulk work waits until Plex is done before it starts the next file.\n\n"
+    "waitForPlex": ("Give Plex, Jellyfin or Emby time to analyse a file.",
+        "When a video file is written again, your media server analyses it again: loudness, intro and credits, "
+        "thumbnails. That is heavy work. Bulk work waits until the server is done before it starts the next "
+        "file. This needs the Plex, Jellyfin or Emby connection.\n\n"
         "Files that weren't rewritten (an external file, or an overwritten subtitle file) don't need the wait."),
-    "waitMax": ("Stop waiting for Plex after this long.", "Bulk work carries on even if Plex is still busy."),
+    "waitMax": ("Stop waiting after this long.", "Bulk work carries on even if the media server is still busy."),
     "activeHours": ("Do bulk work only during certain hours.",
         "For example at night. A file that is being worked on when the time is up is finished first. New "
         "downloads are always handled right away."),
@@ -216,7 +217,8 @@ DOCS = {
     "activeTo": ("Bulk work stops at this time.", "In 24-hour time."),
     "pauseWhilePlaying": ("Stop bulk work while someone is watching.",
         "Keeps the server quiet during a movie. Whatever you choose here, Dimmarr never changes a file that is "
-        "being played; it tries again later."),
+        "being played; it tries again later. Both need the Plex, Jellyfin or Emby connection, which tells "
+        "Dimmarr what is playing."),
     "order": ("Which files bulk work starts with.", "Newest first is handy: the things you just added are done first."),
     "sampleFps": ("How many frames per second are measured.",
         "4 is plenty, because a subtitle line stays on screen for seconds. More is slower and rarely changes a "
@@ -294,6 +296,13 @@ DOCS = {
     "bazarr.pollSeconds": ("How often Dimmarr asks Bazarr what it downloaded.",
         "Every subtitle Bazarr downloads or upgrades is dimmed, wherever Bazarr saved it. You don't have to "
         "change anything in Bazarr."),
+    "jellyfin.apiKey": ("An API key from Jellyfin.", "In Jellyfin: Dashboard → API Keys → the + button."),
+    "emby.apiKey": ("An API key from Emby.", "In Emby: Settings → API Keys → New API Key."),
+    "jellyfin.refresh": ("Tell Jellyfin when a file changed.",
+        "Jellyfin then looks at just that movie or episode about a minute later, so the dimmed subtitle shows up "
+        "without waiting for the next library scan."),
+    "emby.refresh": ("Tell Emby when a file changed.",
+        "Emby then looks at just that movie or episode, so the dimmed subtitle shows up right away."),
     "plex.token": ("Your Plex token.",
         "In Plex Web, open any movie or episode, choose ⋯ → Get Info → View XML, and look at the end of the "
         "address: the part after X-Plex-Token= is your token. Dimmarr selects subtitles for the account this "

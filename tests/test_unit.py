@@ -599,6 +599,39 @@ class Connections(unittest.TestCase):
         s_ = Arr("sonarr", {"url": "http://x", "apiKey": "k", "pathMappings": []})
         self.assertEqual(s_.deleted_from_webhook({"eventType": "SeriesDelete", "series": {"path": "/tv/S"}}), ([], ["/tv/S"]))
 
+class MediaServers(unittest.TestCase):
+    """Jellyfin and Emby: the calls were tried against real servers (Jellyfin 12.4, Emby 4.10); this pins them down"""
+    def setUp(self):
+        self.calls, self.http = [], I.http
+        def fake(method, url, headers=None, params=None, body=None, **kw):
+            self.calls.append((method, url.split("//", 1)[1].split("/", 1)[1], params or {}, body))
+            if url.endswith("System/Info"):
+                return {"Version": "1.2.3", "ServerName": "nas"}
+            if url.endswith("/Sessions"):
+                return [{"NowPlayingItem": {"Path": "/media/movies/A/A.mkv"}}, {"UserName": "idle"}]
+            if url.endswith("ScheduledTasks"):
+                return [{"State": "Idle"}, {"State": "Running"}]
+            if url.endswith("/Items"):
+                return {"Items": [{"Id": "42"}]}
+        I.http = fake
+    def tearDown(self):
+        I.http = self.http
+    def test_calls(self):
+        conf = {"url": "http://nas:8096/", "apiKey": "k", "pathMappings": [{"remote": "/media", "local": "/data"}]}
+        j, e = I.MediaServer("jellyfin", conf), I.MediaServer("emby", conf)
+        self.assertEqual((j.test(), e.test()), ("Jellyfin 1.2.3 (nas)", "Emby 1.2.3 (nas)"))
+        self.assertEqual(self.calls[-1][1], "emby/System/Info")
+        self.assertEqual(j.playing(), {"/data/movies/A/A.mkv"}, "as Dimmarr sees the path")
+        self.assertTrue(j.busy())
+        self.calls.clear()
+        self.assertEqual(j.refresh("/data/movies/A/A.mkv"), "told")
+        self.assertEqual(self.calls, [("POST", "Library/Media/Updated", {},
+                                      {"Updates": [{"Path": "/media/movies/A/A.mkv", "UpdateType": "Modified"}]})])
+        self.calls.clear()
+        self.assertEqual(e.refresh("/data/movies/A/A.mkv"), "refreshed")
+        self.assertEqual([(c[0], c[1]) for c in self.calls], [("GET", "emby/Items"), ("POST", "emby/Items/42/Refresh")])
+        self.assertEqual(self.calls[0][2]["Path"], "/media/movies/A/A.mkv")
+
 class Web(unittest.TestCase):
     def test_local_addresses(self):
         for ip in ["127.0.0.1", "192.168.1.5", "10.0.0.2", "172.16.4.4", "::1", "::ffff:192.168.1.5", "fe80::1"]:

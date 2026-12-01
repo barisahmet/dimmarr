@@ -81,13 +81,13 @@ SECTIONS = [
           options=[["auto", "Automatic"], ["full", "Thorough"], ["balanced", "Balanced"], ["quick", "Quick"]]),
         S("workers", "number", "Bulk Workers", 1, min=1, max=8),
         S("lowPriority", "bool", "Low Priority Bulk Work", True),
-        S("waitForPlex", "bool", "Wait for Plex", True),
-        S("waitMax", "number", "Longest Wait for Plex", 30, min=1, max=240, unit="min", advanced=True,
+        S("waitForPlex", "bool", "Wait for the Media Server", True),
+        S("waitMax", "number", "Longest Wait", 30, min=1, max=240, unit="min", advanced=True,
           showIf={"waitForPlex": True}),
         S("activeHours", "bool", "Bulk Work Only at Certain Hours", False),
         S("activeFrom", "time", "From", "01:00", showIf={"activeHours": True}),
         S("activeTo", "time", "To", "08:00", showIf={"activeHours": True}),
-        S("pauseWhilePlaying", "bool", "Pause Bulk Work While Plex Is Playing", False),
+        S("pauseWhilePlaying", "bool", "Pause Bulk Work While Someone Is Watching", False),
         S("order", "select", "Bulk Order", "newest", options=[["newest", "Newest files first"],
           ["oldest", "Oldest files first"], ["name", "By name"]]),
         S("sampleFps", "number", "Samples per Second", 4, min=1, max=12, advanced=True),
@@ -141,6 +141,10 @@ CONNECTIONS = {
     "bazarr": {"title": "Bazarr", "fields": _connection(
         "http://localhost:6767", S("apiKey", "text", "API Key", ""),
         S("pollSeconds", "number", "Check Every", 60, min=10, max=3600, unit="s"))},
+    "jellyfin": {"title": "Jellyfin", "fields": _connection(
+        "http://localhost:8096", S("apiKey", "text", "API Key", ""), S("refresh", "bool", "Refresh Jellyfin", True))},
+    "emby": {"title": "Emby", "fields": _connection(
+        "http://localhost:8096", S("apiKey", "text", "API Key", ""), S("refresh", "bool", "Refresh Emby", True))},
     "plex": {"title": "Plex", "fields": _connection(
         "http://localhost:32400", S("token", "text", "Token", ""),
         S("refresh", "bool", "Refresh Plex", True),
