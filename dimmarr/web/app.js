@@ -957,7 +957,16 @@ route(/^\/settings\/(media|subtitles|dimming|processing|general|ui)$/, async (m,
       S.settings = r.values; S.fp = r.styleFingerprint; vals = JSON.parse(JSON.stringify(S.settings)); dirty = {};
       if (sec.id === "ui") { localStorage.setItem("dimmarr.theme", vals.theme); applyTheme(vals.theme); }
       toast("Settings saved", "ok"); draw();
-      if (oldFp !== r.styleFingerprint) toast("The Dimming settings changed. Files that are already dimmed keep their old colors until you run Mass Apply → 'Older settings'.", "warn", 9000);
+      if (oldFp !== r.styleFingerprint) {     // the look changed: what is already dimmed still has the old one
+        const req = { languages: ["all"], mode: "outdated" };
+        const n = (await POST("command", { name: "masspreview", ...req }, { quiet: true }).catch(() => ({ count: 0 }))).count;
+        if (!n) return;
+        const later = "They keep their old look until you run Mass Apply → 'Older settings'.";
+        if (await confirmBox("Update dimmed subtitles?", `${n} dimmed ${n === 1 ? "video still has" : "videos still have"} the old look. Update ${n === 1 ? "it" : "them"} now?\n\nThis runs in the background. A subtitle file takes a moment; a subtitle inside a video means that video is written again, which takes longer.`, "Update", "primary")) {
+          const q = await POST("command", { name: "massapply", ...req });
+          toast(`${q.queued} ${q.queued === 1 ? "video" : "videos"} queued`, "ok");
+        } else toast(later, "warn", 9000);
+      }
     } },
     "->",
     { id: "tbAdv", label: vals.showAdvanced ? "Hide Advanced" : "Show Advanced", icon: "sliders", on: vals.showAdvanced, onClick: async el => {

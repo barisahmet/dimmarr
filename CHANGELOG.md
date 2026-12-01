@@ -4,6 +4,10 @@
 
 Experimental: Plex can keep the people you share your server with on the original subtitle while you get the dimmed one.
 
+After a change to the Dimming settings, Dimmarr offers to update the subtitles it has already dimmed.
+
+Fixed: without a graphics card, the lines in the last seconds of a video could get the color of the scene before.
+
 ## 0.3.0
 
 Experimental: picture subtitles from Blu-ray discs (PGS) can now be dimmed too; it's off until you turn it on under Settings → Subtitles.

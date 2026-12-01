@@ -760,7 +760,8 @@ class Engine(unittest.TestCase):
         self.assertFalse(res.remuxed); self.assertEqual(E.sig(v), s0, "the video is not touched")
         txt = rd(os.path.splitext(v)[0] + ".tr.dimmed.srt")
         self.assertIn('<font color="#484848"><b>Karanlıkta bir satır</b></font>', txt)
-        self.assertIn("<b>Aydınlıkta bir satır</b>", txt)
+        self.assertIn("\n<b>Aydınlıkta bir satır</b>", txt, "white: the part after the last key frame is measured too")
+        self.assertIn("\n<b>Son</b>", txt)
 
     def test_26_old_encoding_by_language(self):
         v = self.video(tr=False)

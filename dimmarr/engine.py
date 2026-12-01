@@ -297,17 +297,19 @@ def _measure_cmd(mode, path, cfg, start=None, length=None, skip="noref"):
       nokey  everything but key frames (quick measuring)
       None   nothing"""
     fps, width = int(cfg["sampleFps"]), int(cfg["sampleWidth"])
+    # eof_action=pass: the last frame counts too. With key frames only, that is everything after the last key
+    # frame, which would otherwise take the brightness of the scene before.
     tail = "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-"
     cmd = ["ffmpeg", "-v", "error", "-nostdin"] + (["-skip_frame", skip] if skip else [])
     if mode == "nvidia":
         cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-        vf = f"fps={fps},scale_cuda={width}:-2:format=yuv420p,hwdownload,format=yuv420p,"
+        vf = f"fps={fps}:eof_action=pass,scale_cuda={width}:-2:format=yuv420p,hwdownload,format=yuv420p,"
     elif mode == "vaapi":
         cmd += ["-hwaccel", "vaapi", "-hwaccel_device", cfg["vaapiDevice"], "-hwaccel_output_format", "vaapi"]
-        vf = f"fps={fps},scale_vaapi=w={width}:h=-2:format=nv12,hwdownload,format=nv12,"
+        vf = f"fps={fps}:eof_action=pass,scale_vaapi=w={width}:h=-2:format=nv12,hwdownload,format=nv12,"
     else:
         cmd += ["-threads", str(_cpu_threads())]
-        vf = f"fps={fps},scale={width}:-2,format=yuv420p,"
+        vf = f"fps={fps}:eof_action=pass,scale={width}:-2,format=yuv420p,"
     if start is not None:
         cmd += ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"]
     return cmd + ["-i", path, "-map", "0:v:0", "-vf", vf + tail, "-f", "null", "-"]
