@@ -22,3 +22,25 @@ jobs:
         run: python -m unittest -v tests/test_e2e.py
       - name: JavaScript syntax
         run: node -e "new Function(require('fs').readFileSync('dimmarr/web/app.js','utf8'))"
+
+  image:
+    # the image as people run it, on both kinds of machines (arm64 = Raspberry Pi, many NAS boxes)
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t dimmarr:ci .
+      - name: Tests inside the image
+        run: >
+          docker run --rm --entrypoint sh -v "$PWD:/src:ro" dimmarr:ci -c
+          "cp -r /src /tmp/s && cd /tmp/s && python3 -m unittest tests/test_unit.py tests/test_e2e.py"
+      - name: The container starts and answers
+        run: |
+          docker run -d --name dimmarr -p 7979:7979 -e PUID=1000 -e PGID=1000 dimmarr:ci
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:7979/api/v1/ping && break; sleep 1; done
+          curl -sf http://127.0.0.1:7979/api/v1/ping
+          docker exec dimmarr grep -E "^Uid:\s+1000" /proc/1/status
+          docker logs dimmarr

@@ -362,7 +362,7 @@ def make_handler(app):
                 b = self.body() if method == "POST" else {}
                 if parts[1:] == ["test"]:
                     kind = b.get("kind")
-                    if kind not in ("sonarr", "radarr", "bazarr", "plex"):
+                    if kind not in cfg.schema()["connections"]:
                         raise Api(400, "Unknown connection")
                     conf = dict(cfg.conn(kind)); conf.update(b.get("values") or {})
                     ok, msg = A.test_connection(kind, conf)
@@ -499,6 +499,8 @@ def make_handler(app):
                         log.info("%s webhook test received", kind.title())
                         return self.send(200, {"ok": True})
                     conn = A.connection(kind)
+                    if kind == "sonarr":             # its episode names may have changed
+                        A._episodes.pop((b.get("series") or {}).get("id"), None)
                     if ev.endswith("Delete"):
                         gone, folders = conn.deleted_from_webhook(b)
                         log.info("%s webhook (%s): %d files, %d folders", kind.title(), ev, len(gone), len(folders))

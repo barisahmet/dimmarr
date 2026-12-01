@@ -171,11 +171,13 @@ DOCS = {
     "gpu": ("What reads the video to measure its brightness.",
         "To know how bright each scene is, Dimmarr has to play through the whole video once, very fast. A "
         "graphics card does that many times faster than the processor.\n\n"
-        "• Automatic: an NVIDIA card if Dimmarr can see one, otherwise the processor.\n"
+        "• Automatic: an NVIDIA card if Dimmarr can see one, else Intel or AMD graphics, else the processor.\n"
         "• NVIDIA: the card has to be passed to the container (see the README).\n"
         "• VAAPI: Intel and AMD graphics; /dev/dri has to be passed to the container.\n"
         "• CPU only: works everywhere, slowest.\n\n"
-        "If the graphics card can't read a certain video, Dimmarr uses the processor for that one."),
+        "If the graphics card can't read a certain video, Dimmarr uses the processor for that one. The first "
+        "time it meets a new kind of video, it also measures a few seconds both ways and only trusts the "
+        "graphics card if the results agree."),
     "vaapiDevice": ("The graphics device VAAPI uses.", "This is almost always /dev/dri/renderD128."),
     "decoders": ("With a graphics card: parts of a video measured at once.",
         "A long video is split into this many parts, and the parts are measured side by side. Many graphics cards "
@@ -266,6 +268,18 @@ DOCS = {
     "*.pathMappings": ("Only if the app sees your files under another path.",
         "Apps in different containers can see the same files under different paths. If this app calls a folder "
         "/tv and Dimmarr sees it as /data/tv, add that pair here. If both use the same paths, leave this empty."),
+    "notify.service": ("Where the messages go.",
+        "• Discord: in your server, open a channel's settings → Integrations → Webhooks, make one and copy its "
+        "address.\n"
+        "• ntfy: the address of your topic, like https://ntfy.sh/my-secret-topic.\n"
+        "• Other: Dimmarr sends a small JSON message (app, title, message) to the address. Many tools can "
+        "receive that."),
+    "notify.url": ("The address messages are sent to.", "Treat it like a password: anyone who has it can post there."),
+    "notify.onFailed": ("Tell me when a file fails.",
+        "If many files fail in a row, you get one message with the list, not one per file."),
+    "notify.onHealth": ("Tell me when a connection breaks or comes back.",
+        "For example when Sonarr can't be reached any more."),
+    "notify.onUpdate": ("Tell me about new versions.", "Once per version."),
     "sonarr.apiKey": ("Sonarr's API key.", "You'll find it in Sonarr under Settings → General → Security."),
     "radarr.apiKey": ("Radarr's API key.", "You'll find it in Radarr under Settings → General → Security."),
     "bazarr.apiKey": ("Bazarr's API key.", "You'll find it in Bazarr under Settings → General → Security."),

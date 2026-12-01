@@ -993,10 +993,11 @@ const CONN_INFO = {
   radarr: "Your movies with their posters. New movies are dimmed as soon as Radarr imports them.",
   bazarr: "Every subtitle Bazarr downloads is dimmed, wherever Bazarr saves it.",
   plex: "Plex shows the dimmed subtitle right away and switches to it for you. Dimmarr also waits while Plex is busy and never touches a file that is being played.",
+  notify: "A message on Discord, ntfy or your own webhook when a file fails, a connection breaks or a new version is out.",
 };
 route(/^\/settings\/connections$/, async (m, qs, gen) => {
   await loadSettings(true);
-  const c = page(gen, [{ label: "Test All", icon: "refresh", onClick: async () => { for (const k of Object.keys(CONN_INFO)) if (S.settings.connections[k].enabled) { const r = await POST("connections/test", { kind: k }); toast(`${k}: ${r.message}`, r.ok ? "ok" : "err"); } draw(); } }]);
+  const c = page(gen, [{ label: "Test All", icon: "refresh", onClick: async () => { for (const k of Object.keys(CONN_INFO)) if (k !== "notify" && S.settings.connections[k].enabled) { const r = await POST("connections/test", { kind: k }); toast(`${k}: ${r.message}`, r.ok ? "ok" : "err"); } draw(); } }]);
   async function draw() {
     const state = await GET("connections/state").catch(() => ({}));
     c.innerHTML = `<fieldset><legend>Connections</legend></fieldset>
@@ -1004,10 +1005,10 @@ route(/^\/settings\/connections$/, async (m, qs, gen) => {
       With them, a new download is dimmed within seconds and Plex shows the dimmed subtitle right away.</div></div><div class="conn-grid"></div>`;
     const grid = $(".conn-grid", c);
     for (const [k, info] of Object.entries(CONN_INFO)) {
-      const conf = S.settings.connections[k], st = state[k];
+      const conf = S.settings.connections[k], st = k === "notify" ? { ok: true, message: "" } : state[k];
       const dot = !conf.enabled ? "" : st ? (st.ok ? "ok" : "err") : "warn";
       const card = h(`<div class="conn"><div class="name"><span class="dot ${dot}"></span>${esc(S.schema.connections[k].title)}</div>
-        <div class="desc">${esc(info)}</div><div>${conf.enabled ? `<span class="label ${st && st.ok ? "ok" : st ? "err" : "warn"}">${esc(st ? (st.ok ? "Connected" : "Error") : "Not tested")}</span> <span class="muted" style="font-size:12px">${esc(st ? st.message : "")}</span>` : '<span class="label outline">Disabled</span>'}</div></div>`);
+        <div class="desc">${esc(info)}</div><div>${conf.enabled ? `<span class="label ${st && st.ok ? "ok" : st ? "err" : "warn"}">${esc(st ? (st.ok ? (k === "notify" ? "On" : "Connected") : "Error") : "Not tested")}</span> <span class="muted" style="font-size:12px">${esc(st ? st.message : "")}</span>` : '<span class="label outline">Disabled</span>'}</div></div>`);
       card.onclick = () => connDialog(k, draw);
       grid.appendChild(card);
     }

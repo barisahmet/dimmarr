@@ -5,6 +5,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from dimmarr import config as C, engine as E, web as W
 from dimmarr.app import App
 from dimmarr.db import DB
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def rd(p):
     with open(p, encoding="utf-8") as f:
@@ -922,6 +923,51 @@ class Service(unittest.TestCase):
         finally:
             self.call("POST", "/api/v1/queue/clear", {"bulkOnly": True})
             self.app.db.kv_set("bulkPaused", False)
+
+    def test_z14_notifications_and_episode_names(self):
+        got = []
+        class Sink(BaseHTTPRequestHandler):
+            def do_POST(self):
+                got.append((self.headers.get("Content-Type"), self.rfile.read(int(self.headers["Content-Length"])).decode()))
+                self.send_response(204); self.end_headers()
+            def log_message(self, *a): pass
+        sink = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        threading.Thread(target=sink.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{sink.server_address[1]}/hook"
+        try:
+            for service, check in (("discord", lambda b: json.loads(b)["content"].startswith("**Dimmarr**")),
+                                   ("ntfy", lambda b: b.startswith("Dimmarr\n")),
+                                   ("webhook", lambda b: json.loads(b)["app"] == "Dimmarr")):
+                st, r = self.call("POST", "/api/v1/connections/test", {"kind": "notify", "values": {"service": service, "url": url}})
+                self.assertTrue(r["ok"], r); self.assertTrue(check(got[-1][1]), got[-1])
+            self.app.cfg.update({"connections": {"notify": {"enabled": True, "service": "webhook", "url": url, "onHealth": False}}}, None)
+            got.clear()
+            for i in range(14):
+                self.app.notify("failed", f"Could not dim file {i}")
+            self.app.notify("health", "Sonarr can't be reached")          # turned off above
+            self.assertEqual(got, [], "collected first")
+            self.app._send_notes()
+            self.assertEqual(len(got), 1, "one message for many failures")
+            msg = json.loads(got[0][1])["message"]
+            self.assertIn("file 0", msg); self.assertIn("and 4 more", msg); self.assertNotIn("Sonarr", msg)
+        finally:
+            sink.shutdown(); sink.server_close()
+            self.app.cfg.update({"connections": {"notify": {"enabled": False, "url": ""}}}, None)
+        # episode names from Sonarr, with the file name as the fallback
+        a = os.path.join(self.lib, "Show A", "Season 1", "Show A - S01E01.mkv")
+        folder = os.path.join(self.lib, "Show A")
+        class Sonarr:
+            def episodes(self, sid): return {a: "S01E01 · Pilot"}
+        keep = (self.app.connection, self.app.enabled, self.app._items.get("series"))
+        self.app.connection, self.app.enabled = (lambda kind: Sonarr()), (lambda kind: kind == "sonarr")
+        self.app._items["series"] = (time.time() + 60, [{"id": 7, "title": "Show A", "path": folder, "year": 2020}])
+        try:
+            self.assertEqual(self.app.titles([a])[a], "Show A S01E01 · Pilot")
+            other = os.path.join(folder, "Season 1", "Show A - S01E09.mkv")
+            self.assertEqual(self.app.titles([other])[other], "Show A S01E09", "a file Sonarr does not list")
+        finally:
+            self.app.connection, self.app.enabled = keep[0], keep[1]
+            self.app._items.pop("series", None); self.app._episodes.clear()
 
     def test_z8_folder_picker(self):
         st, d = self.call("GET", "/api/v1/filesystem?path=" + urllib.parse.quote(self.lib))

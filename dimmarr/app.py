@@ -4,7 +4,7 @@ import fcntl, json, logging, os, platform, re, shutil, subprocess, sys, threadin
 from . import __version__, engine, languages as L, logs
 from .config import Config
 from .db import DB
-from .integrations import Arr, Bazarr, Plex, friendly
+from .integrations import Arr, Bazarr, Notifier, Plex, friendly
 
 log = logging.getLogger("dimmarr.app")
 qlog = logging.getLogger("dimmarr.queue")
@@ -40,6 +40,10 @@ class App:
         self._playing = (0, set())
         self._items = {}              # kind -> (ts, items)
         self._conns = {}              # kind -> (settings, client): Plex keeps its library sections between calls
+        self._episodes = {}           # Sonarr series id -> (valid until, {path: "S01E02 · Title"})
+        self._notes = []              # notification lines waiting to be sent together
+        self._notes_last = 0.0
+        self._notes_timer = None
         self.update_info = None
         self.cfg.listeners.append(self._on_settings)
         self._lock_fd = None
@@ -129,7 +133,8 @@ class App:
     # ------------------------------------------------------------ connections
     def connection(self, kind, conf=None):
         """client for a connected app; conf = settings that are being tested and not saved yet"""
-        make = (lambda c: Arr(kind, c)) if kind in ("sonarr", "radarr") else {"bazarr": Bazarr, "plex": Plex}[kind]
+        make = (lambda c: Arr(kind, c)) if kind in ("sonarr", "radarr") else \
+            {"bazarr": Bazarr, "plex": Plex, "notify": Notifier}[kind]
         if conf is not None:
             return make(conf)
         conf = self.cfg.conn(kind)
@@ -140,7 +145,33 @@ class App:
 
     def enabled(self, kind):
         c = self.cfg.conn(kind)
-        return c["enabled"] and (c.get("apiKey") or c.get("token"))
+        return c["enabled"] and (c.get("apiKey") or c.get("token") or (kind == "notify" and c.get("url")))
+
+    def notify(self, event, line):
+        """tell the user (Connections → Notifications). Lines that come close together go out as one message, at
+        most one every ten minutes: a library on a share that went away must not send a thousand messages."""
+        c = self.cfg.conn("notify")
+        if not self.enabled("notify") or not c.get({"failed": "onFailed", "health": "onHealth", "update": "onUpdate"}[event]):
+            return
+        with self.lock:
+            self._notes.append(line)
+            if self._notes_timer is None:
+                wait = max(5.0, self._notes_last + 600 - time.time())      # 5 s: collect what belongs together
+                self._notes_timer = threading.Timer(wait, self._send_notes)
+                self._notes_timer.daemon = True
+                self._notes_timer.start()
+
+    def _send_notes(self):
+        with self.lock:
+            lines, self._notes, self._notes_timer = self._notes, [], None
+            self._notes_last = time.time()
+        if not lines:
+            return
+        text = "\n".join(lines[:10]) + (f"\n… and {len(lines) - 10} more" if len(lines) > 10 else "")
+        try:
+            self.connection("notify").send("Dimmarr", text)
+        except Exception as e:
+            logging.getLogger("dimmarr.connections").warning("Notification not sent: %s", friendly(e))
 
     def test_connection(self, kind, conf=None):
         try:
@@ -153,12 +184,15 @@ class App:
             self.conn_state[kind] = {"ok": ok, "message": msg, "ts": time.time()}
             if ok and prev is not True:
                 logging.getLogger("dimmarr.connections").info("%s connected: %s", kind.title(), msg)
+                if prev is False:
+                    self.notify("health", f"{kind.title()} works again.")
             elif not ok and prev is not False:
                 logging.getLogger("dimmarr.connections").warning("%s: %s", kind.title(), msg)
+                self.notify("health", f"{kind.title()} can't be reached: {msg}")
         return ok, msg
 
     def test_all_connections(self):
-        for kind in ("sonarr", "radarr", "bazarr", "plex"):
+        for kind in ("sonarr", "radarr", "bazarr", "plex"):      # not the notifications: a test sends a message
             if self.cfg.conn(kind)["enabled"]:
                 ok, _ = self.test_connection(kind)
                 if ok and kind in ("sonarr", "radarr"):
@@ -385,6 +419,8 @@ class App:
             except Exception as e:
                 msg = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
                 qlog.error("Failed: %s: %s", path, msg, exc_info=not isinstance(e, RuntimeError))
+                self.notify("failed", f"Could not {'undo' if output == 'undo' else 'dim'} "
+                                      f"{self.titles([path]).get(path) or os.path.basename(path)}: {msg[:300]}")
                 self.db.add_history(path, None, "failed", job["source"], {"error": msg[:1000]})
                 for lang in (job["langs"] or []) if output != "undo" else []:
                     if lang not in ("all", "auto"):
@@ -785,6 +821,7 @@ class App:
         """what to call videos in lists instead of their file names: {path: "Movie (2019)" or "Show S01E02"}"""
         folders = {it["path"]: (kind, it) for kind in ("series", "movies") for it in self._library_items(kind)}
         out = {}
+        budget = [8]                   # series that may be looked up in Sonarr for this list; the rest next time
         for p in set(paths):
             d = os.path.dirname(p)
             while d not in folders and len(d) > 1:
@@ -795,6 +832,10 @@ class App:
             if kind == "movies":
                 out[p] = it["title"] + (f" ({it['year']})" if it.get("year") else "")
                 continue
+            ep = self._episode_names(it, budget).get(p) if it.get("id") is not None else None
+            if ep:
+                out[p] = f"{it['title']} {ep}"
+                continue
             name = os.path.basename(p)
             m = re.search(r"(?<![A-Za-z0-9])S(\d{1,4})[ ._-]?E(\d{1,4})(?:-?E(\d{1,4}))?", name, re.I)
             day = re.search(r"(?<!\d)(\d{4})[ ._-](\d{2})[ ._-](\d{2})(?!\d)", name)
@@ -804,6 +845,23 @@ class App:
             elif day:
                 out[p] = f"{it['title']} {day.group(1)}-{day.group(2)}-{day.group(3)}"
         return out
+
+    def _episode_names(self, series, budget):
+        """{path: "S01E02 · Title"} of a Sonarr series, remembered for a few hours"""
+        cached = self._episodes.get(series["id"])
+        if cached and time.time() < cached[0]:
+            return cached[1]
+        if budget[0] <= 0 or not self.enabled("sonarr"):
+            return cached[1] if cached else {}
+        budget[0] -= 1
+        try:
+            names = self.connection("sonarr").episodes(series["id"])
+            self._episodes[series["id"]] = (time.time() + 6 * 3600, names)
+        except Exception as e:
+            logging.getLogger("dimmarr.connections").debug("Sonarr episodes: %s", friendly(e))
+            names = cached[1] if cached else {}
+            self._episodes[series["id"]] = (time.time() + 300, names)       # not again right away
+        return names
 
     def library(self, kind):
         """series or movies with what Dimmarr knows about their files"""
@@ -904,8 +962,8 @@ class App:
             except Exception:
                 pass
             return "NVIDIA"
-        if os.path.exists(self.cfg["vaapiDevice"]):
-            return f"VAAPI device {self.cfg['vaapiDevice']}"
+        if engine._have_vaapi(self.cfg.data):
+            return f"Intel/AMD graphics (VAAPI, {self.cfg['vaapiDevice']})"
         return "none (CPU decoding)"
 
     def status(self):
@@ -945,6 +1003,11 @@ class App:
             issues.append({"type": "warning", "source": "Decoding", "message":
                            f"Hardware decoding failed {engine.GPU_STATE['fallbacks']} times, CPU was used "
                            f"({lf.get('error', '')[:120]})", "link": "/system/logs"})
+        if engine.GPU_STATE["distrusted"]:
+            issues.append({"type": "warning", "source": "Decoding", "message":
+                           f"Hardware decoding ({engine.GPU_STATE['distrusted']}) measured other brightness values "
+                           "than software decoding, so the CPU is used for those videos. Please report this with "
+                           "your hardware.", "link": "/system/logs"})
         if self.cfg["gpu"] == "nvidia" and not engine._have_nvidia():
             issues.append({"type": "warning", "source": "Decoding", "message": "NVIDIA selected but no NVIDIA GPU is "
                            "visible in the container (--gpus all / runtime: nvidia)", "link": "/settings/processing"})
@@ -1000,6 +1063,9 @@ class App:
                                           "notes": x.get("body") or "", "url": x.get("html_url")} for x in rels[:10]]}
         if self.update_info["available"]:
             logging.getLogger("dimmarr.updates").info("Dimmarr %s is available (running %s)", latest, __version__)
+            if self.db.kv_get("notifiedVersion") != latest:
+                self.db.kv_set("notifiedVersion", latest)
+                self.notify("update", f"Dimmarr {latest} is out (you have {__version__}).")
 
     def cleanup_leftovers(self):
         n = 0

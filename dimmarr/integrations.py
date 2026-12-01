@@ -7,7 +7,7 @@ from . import languages as L
 log = logging.getLogger("dimmarr.connections")
 UA = "Dimmarr"
 
-def http(method, url, headers=None, params=None, body=None, timeout=20, raw=False, verify=True):
+def http(method, url, headers=None, params=None, body=None, timeout=20, raw=False, verify=True, text=None):
     if params:
         url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
     data = None
@@ -15,6 +15,8 @@ def http(method, url, headers=None, params=None, body=None, timeout=20, raw=Fals
     h.update(headers or {})
     if body is not None:
         data = json.dumps(body).encode(); h["Content-Type"] = "application/json"
+    elif text is not None:
+        data = text.encode(); h["Content-Type"] = "text/plain; charset=utf-8"
     req = urllib.request.Request(url, data=data, headers=h, method=method)
     ctx = None
     if url.startswith("https") and not verify:
@@ -74,6 +76,23 @@ class Arr:
             out.append({"id": x["id"], "title": x.get("title", ""), "sortTitle": x.get("sortTitle") or x.get("title", ""),
                         "year": x.get("year"), "path": map_path(p.rstrip("/"), self.c["pathMappings"]),
                         "status": x.get("status", ""), "network": x.get("network") or x.get("studio") or ""})
+        return out
+
+    def episodes(self, series_id):
+        """{video path: "S01E02 · Episode Title"} for the files of one series (Sonarr)"""
+        eps = {}
+        for e in self.get("episode", seriesId=series_id):
+            if e.get("episodeFileId"):
+                eps.setdefault(e["episodeFileId"], []).append(e)
+        out = {}
+        for f in self.get("episodefile", seriesId=series_id):
+            es = sorted(eps.get(f.get("id"), []), key=lambda e: (e.get("seasonNumber", 0), e.get("episodeNumber", 0)))
+            if not es or not f.get("path"):
+                continue
+            num = f"S{es[0].get('seasonNumber', 0):02}E{es[0].get('episodeNumber', 0):02}" + \
+                (f"-E{es[-1].get('episodeNumber', 0):02}" if len(es) > 1 else "")
+            names = " / ".join(dict.fromkeys(e["title"] for e in es if e.get("title")))
+            out[map_path(f["path"], self.c["pathMappings"])] = num + (f" · {names}" if names else "")
         return out
 
     def poster(self, item_id):
@@ -223,6 +242,26 @@ class Bazarr:
         except Exception as e:
             log.debug("bazarr lookup: %s", e)
         return None
+
+
+class Notifier:
+    """messages to Discord, ntfy or any address that takes JSON"""
+    def __init__(self, conf):
+        self.c = conf
+
+    def send(self, title, message):
+        url, kind = self.c["url"].strip(), self.c.get("service", "discord")
+        verify = self.c.get("verifySsl", True)
+        if kind == "discord":
+            http("POST", url, body={"content": f"**{title}**\n{message}"[:1990]}, raw=True, verify=verify)
+        elif kind == "ntfy":
+            http("POST", url, text=f"{title}\n{message}", raw=True, verify=verify)
+        else:
+            http("POST", url, body={"app": "Dimmarr", "title": title, "message": message}, raw=True, verify=verify)
+
+    def test(self):
+        self.send("Dimmarr", "This is a test. Notifications work.")
+        return "Test message sent"
 
 
 class Plex:

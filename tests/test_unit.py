@@ -369,10 +369,13 @@ class Measuring(unittest.TestCase):
     def setUp(self):
         self.calls, self.skips = [], []
         self.orig = E._measure_parts
-        self.have = E._have_nvidia
+        self.have, self.verify = E._have_nvidia, E._verify_hw
         E._have_nvidia = lambda: False
+        E._verify_hw = lambda *a: True
+        E.HW_CHECKED.clear()
     def tearDown(self):
-        E._measure_parts, E._have_nvidia = self.orig, self.have
+        E._measure_parts, E._have_nvidia, E._verify_hw = self.orig, self.have, self.verify
+        E.HW_CHECKED.clear(); E.GPU_STATE["distrusted"] = None
     def fake(self, answer):
         def f(mode, path, cfg, tmpdir, parts, skip="noref"):
             self.calls.append((mode, list(parts)))
@@ -419,6 +422,38 @@ class Measuring(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             E.measure("/x.mkv", cfg(gpu="cpu"), "/tmp")
         self.assertEqual(len(self.calls), 2, "tried once more with every frame before giving up")
+
+    def test_hardware_decoder_is_checked_against_software(self):
+        E._verify_hw = self.verify
+        v = {"codec_name": "hevc", "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084"}
+        good = [(540.0 + i * 0.25, 60.0 + i) for i in range(32)]
+        self.fake(lambda mode, parts: (good, None))
+        self.assertTrue(E._verify_hw("vaapi", "/x.mkv", cfg(), "/tmp", 1800.0, v))
+        self.assertEqual([c[0] for c in self.calls], ["vaapi", "cpu"]); self.assertEqual(self.calls[0][1], [(540, 8.0)])
+        self.assertTrue(E._verify_hw("vaapi", "/x.mkv", cfg(), "/tmp", 1800.0, v)); self.assertEqual(len(self.calls), 2, "once per kind")
+        # a decoder that returns other values (e.g. a tone-mapped picture) is not used for that kind of video
+        v2 = dict(v, codec_name="av1")
+        self.fake(lambda mode, parts: ([(t, y + (30 if mode == "vaapi" else 0)) for t, y in good], None))
+        with self.assertLogs("dimmarr.engine", "WARNING"):
+            self.assertFalse(E._verify_hw("vaapi", "/x.mkv", cfg(), "/tmp", 1800.0, v2))
+        c = cfg(gpu="vaapi")
+        self.assertEqual(E.measure_modes(c, v2), ["cpu"]); self.assertEqual(E.measure_modes(c, v), ["vaapi", "cpu"])
+        self.assertTrue(E.quick_measuring(c, v2)); self.assertFalse(E.quick_measuring(c, v))
+        self.assertIn("vaapi for av1", E.GPU_STATE["distrusted"])
+        # a decoder that cannot read the file at all is the normal fallback's business
+        self.fake(lambda mode, parts: (None, "no device") if mode == "nvidia" else (good, None))
+        self.assertTrue(E._verify_hw("nvidia", "/x.mkv", cfg(), "/tmp", 1800.0, v))
+    def test_automatic_picks_intel_or_amd_graphics(self):
+        keep = E._have_vaapi
+        try:
+            E._have_vaapi = lambda c: True
+            self.assertEqual(E.measure_modes(cfg()), ["vaapi", "cpu"])
+            self.assertFalse(E.quick_measuring(cfg()), "thorough with a graphics card")
+            E._have_nvidia = lambda: True
+            self.assertEqual(E.measure_modes(cfg()), ["nvidia", "cpu"], "NVIDIA first")
+            self.assertEqual(E.measure_modes(cfg(gpu="cpu")), ["cpu"])
+        finally:
+            E._have_vaapi = keep
 
 class Logs(unittest.TestCase):
     def test_level_filter_includes_more_severe(self):

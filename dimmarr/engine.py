@@ -202,7 +202,7 @@ def to_nits(y8, kind):
         return 1000.0 * s ** 1.2
     return 100.0 * e ** 2.4
 
-GPU_STATE = {"fallbacks": 0, "last_fallback": None, "mode": None}
+GPU_STATE = {"fallbacks": 0, "last_fallback": None, "mode": None, "distrusted": None}
 
 def _have_nvidia():
     return os.path.exists("/dev/nvidiactl") or os.path.exists("/dev/nvidia0")
@@ -211,17 +211,57 @@ def _have_nvidia():
 SEEKABLE = (".mkv", ".mp4", ".m4v", ".mov", ".webm")
 PART_MIN_SECONDS = 300          # shorter videos are not worth splitting
 
-def measure_modes(cfg):
-    """the decoders to try, in order"""
-    mode = cfg["gpu"]
-    return (["nvidia"] if mode == "nvidia" or (mode == "auto" and _have_nvidia()) else []) + \
-           (["vaapi"] if mode == "vaapi" else []) + ["cpu"]
+def _have_vaapi(cfg):
+    dev = cfg.get("vaapiDevice") or ""
+    return os.path.exists(dev) and os.access(dev, os.R_OK | os.W_OK)
 
-def quick_measuring(cfg):
+HW_CHECKED = {}     # (decoder, codec, pixel format, transfer) -> does it measure the same as software decoding?
+
+def _hw_key(mode, v):
+    return (mode, (v or {}).get("codec_name"), (v or {}).get("pix_fmt"), (v or {}).get("color_transfer"))
+
+def measure_modes(cfg, v=None):
+    """the decoders to try, in order. Automatic: an NVIDIA card, else Intel/AMD graphics (VAAPI), else the CPU.
+    A hardware decoder that was found to measure this kind of video wrongly is left out."""
+    mode = cfg["gpu"]
+    if mode == "nvidia" or (mode == "auto" and _have_nvidia()):
+        hw = ["nvidia"]
+    elif mode == "vaapi" or (mode == "auto" and _have_vaapi(cfg)):
+        hw = ["vaapi"]
+    else:
+        hw = []
+    return [m for m in hw if HW_CHECKED.get(_hw_key(m, v)) is not False] + ["cpu"]
+
+def quick_measuring(cfg, v=None):
     """key frames only? Chosen by the user, or automatically when there is no hardware decoder: decoding every
     frame of a 4K video on a small CPU takes hours, its key frames (one every few seconds) take minutes"""
     how = cfg.get("measureMode", "auto")
-    return how == "quick" or (how == "auto" and measure_modes(cfg)[0] == "cpu")
+    return how == "quick" or (how == "auto" and measure_modes(cfg, v)[0] == "cpu")
+
+def _verify_hw(mode, path, cfg, tmpdir, duration, v):
+    """the first time a hardware decoder meets a kind of video, a few seconds are measured with it and with
+    software decoding. Drivers differ, and a decoder that quietly returns other brightness values (a wrong
+    pixel format, a tone-mapped picture) would color every subtitle wrongly."""
+    key = _hw_key(mode, v)
+    if key in HW_CHECKED or duration < 120 or not path.lower().endswith(SEEKABLE):
+        return HW_CHECKED.get(key, True)
+    part = [(math.floor(duration * 0.3), 8.0)]
+    hw, _ = _measure_parts(mode, path, cfg, tmpdir, part, skip=None)
+    if hw is None:
+        return True                    # it cannot decode this file at all: the normal fallback deals with that
+    sw, _ = _measure_parts("cpu", path, cfg, tmpdir, part, skip=None)
+    if not sw:
+        return True                    # nothing to compare with
+    a, b = dict(hw), dict(sw)
+    both = [abs(a[t] - b[t]) for t in a if t in b]
+    ok = len(both) >= len(sw) // 2 and statistics.fmean(both) <= 4.0
+    HW_CHECKED[key] = ok
+    if not ok:
+        diff = statistics.fmean(both) if both else float("nan")
+        GPU_STATE["distrusted"] = f"{mode} for {key[1]} {key[2]}"
+        log.warning("measure: %s decoding gives other brightness values than software decoding for %s %s videos "
+                    "(off by %.1f of 255); using the CPU for those", mode, key[1], key[2], diff)
+    return ok
 
 def _cpu_threads():
     return max(1, min(4, (os.cpu_count() or 2) // 2))      # leave half of a small machine to everything else
@@ -292,12 +332,12 @@ def _measure_parts(mode, path, cfg, tmpdir, parts, skip="noref"):
         return None, err
     return [x for r in results for x in r], None
 
-def measure(path, cfg, tmpdir, duration=0.0):
+def measure(path, cfg, tmpdir, duration=0.0, v=None):
     """brightness timeline of a video: (t0, step, [average luma per sample]).
     With a hardware decoder, long videos are measured in several parts at once (Parallel Decoders): a GPU
     decodes one stream only so fast, but several at the same time."""
     step = 1.0 / int(cfg["sampleFps"])
-    quick = quick_measuring(cfg)
+    quick = quick_measuring(cfg, v)
     skip = "nokey" if quick else "noref"
     n_parts = max(1, int(cfg.get("decoders", 1)))
     whole = [(None, None)]
@@ -306,7 +346,7 @@ def measure(path, cfg, tmpdir, duration=0.0):
         n_parts = min(n_parts, int(duration // PART_MIN_SECONDS))
         size = math.ceil(duration / n_parts / step) * step          # parts start on the sample grid
         parts = [(i * size, size) for i in range(n_parts)]
-    modes = measure_modes(cfg)
+    modes = [m for m in measure_modes(cfg, v) if m == "cpu" or _verify_hw(m, path, cfg, tmpdir, duration, v)]
     samples = err = None
     for i, m in enumerate(modes):
         pt = whole if m == "cpu" else parts            # the CPU is already busy with one
@@ -347,7 +387,7 @@ def _luma_variant(v, cfg):
     ident = "|".join(str(x) for x in (v.get("codec_name"), v.get("width"), v.get("height"), v.get("pix_fmt")))
     if int(cfg["sampleFps"]) != 4 or int(cfg["sampleWidth"]) != 480:
         ident += f"|{cfg['sampleFps']}|{cfg['sampleWidth']}"
-    if quick_measuring(cfg):
+    if quick_measuring(cfg, v):
         ident += "|keys"               # a quick measurement is not reused when thorough measuring is asked for
     return ident
 
@@ -396,7 +436,7 @@ def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0
     if not measure_ok:
         return None
     t = time.time()
-    s0, step, ys = measure(path, cfg, os.path.join(state_dir, "tmp"), duration)
+    s0, step, ys = measure(path, cfg, os.path.join(state_dir, "tmp"), duration, v)
     a = array.array("H", [min(65535, round(y * 100)) for y in ys])
     ys = [y / 100 for y in a]          # exactly what the cache returns -> same colors next time
     _luma_write(f, {"t0": s0, "step": step, "kind": luma_kind(v), "path": path, "sigs": [vsig]}, a.tobytes())

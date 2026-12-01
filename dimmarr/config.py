@@ -73,7 +73,7 @@ SECTIONS = [
     ]},
     {"id": "processing", "title": "Processing", "fields": [
         S("gpu", "select", "Hardware Decoding", "auto",
-          options=[["auto", "Automatic (NVIDIA if there is one)"], ["nvidia", "NVIDIA"], ["vaapi", "VAAPI (Intel / AMD)"],
+          options=[["auto", "Automatic"], ["nvidia", "NVIDIA"], ["vaapi", "VAAPI (Intel / AMD)"],
                    ["cpu", "CPU only"]]),
         S("vaapiDevice", "text", "VAAPI Device", "/dev/dri/renderD128", showIf={"gpu": "vaapi"}, advanced=True),
         S("decoders", "number", "Parallel Decoders", 2, min=1, max=8),
@@ -123,7 +123,19 @@ def _connection(url, key_field, *extra):
             S("pathMappings", "mappings", "Path Mappings", []),
             S("verifySsl", "bool", "Verify HTTPS Certificate", True)]
 
+NOTIFY_EVENTS = [["failed", "A file could not be dimmed"], ["health", "A connection stops or starts working"],
+                 ["update", "A new version of Dimmarr is out"]]
+
 CONNECTIONS = {
+    "notify": {"title": "Notifications", "fields": [
+        S("enabled", "bool", "Enable", False),
+        S("service", "select", "Service", "discord",
+          options=[["discord", "Discord"], ["ntfy", "ntfy"], ["webhook", "Other (JSON webhook)"]]),
+        S("url", "text", "Address", ""),
+        S("onFailed", "bool", NOTIFY_EVENTS[0][1], True),
+        S("onHealth", "bool", NOTIFY_EVENTS[1][1], True),
+        S("onUpdate", "bool", NOTIFY_EVENTS[2][1], True),
+        S("verifySsl", "bool", "Verify HTTPS Certificate", True)]},
     "sonarr": {"title": "Sonarr", "fields": _connection("http://localhost:8989", S("apiKey", "text", "API Key", ""))},
     "radarr": {"title": "Radarr", "fields": _connection("http://localhost:7878", S("apiKey", "text", "API Key", ""))},
     "bazarr": {"title": "Bazarr", "fields": _connection(
