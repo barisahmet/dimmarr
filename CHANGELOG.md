@@ -8,6 +8,8 @@ After a change to the Dimming settings, Dimmarr offers to update the subtitles i
 
 Fixed: without a graphics card, the lines in the last seconds of a video could get the color of the scene before.
 
+The darkest color is picked with a slider and is always a gray.
+
 ## 0.3.0
 
 Experimental: picture subtitles from Blu-ray discs (PGS) can now be dimmed too; it's off until you turn it on under Settings → Subtitles.

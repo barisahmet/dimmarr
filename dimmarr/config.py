@@ -55,7 +55,7 @@ SECTIONS = [
     {"id": "dimming", "title": "Dimming", "fields": [
         S("darkNits", "number", "Dark Scene", 0.15, min=0.01, max=100, step=0.01, unit="nits"),
         S("brightNits", "number", "Bright Scene", 8.0, min=0.1, max=1000, step=0.1, unit="nits"),
-        S("darkColor", "color", "Darkest Color", "#484848"),
+        S("darkColor", "color", "Darkest Color", "#484848", mono=True),
         S("brightColor", "color", "Brightest Color", "#FFFFFF"),
         S("curve", "select", "Curve", "log",
           options=[["log", "Logarithmic (how eyes see brightness)"], ["linear", "Linear"], ["gamma", "Gamma"]]),
@@ -199,6 +199,8 @@ def coerce(field, value):
         v = str(value).strip().upper()
         if not (len(v) == 7 and v[0] == "#" and all(c in "0123456789ABCDEF" for c in v[1:])):
             raise ValueError(f"{field['label']}: use #RRGGBB")
+        if field.get("mono"):              # a gray: dimming changes how bright a line is, not its color
+            v = "#" + max(v[1:3], v[3:5], v[5:7]) * 3
         return v
     if t == "time":
         h, m = str(value).split(":")
@@ -241,6 +243,9 @@ class Config:
                             self.data["connections"][ck].update(cv)
                 else:
                     self.data[k] = v
+        for f in _fields().values():        # a darkest color with a tint, saved before 0.3.1, becomes its gray
+            if f.get("mono") and coerce(f, self.data[f["key"]]) != self.data[f["key"]]:
+                self.data[f["key"]] = coerce(f, self.data[f["key"]]); changed = True
         if not self.data.get("apiKey"):
             self.data["apiKey"] = secrets.token_hex(16); changed = True
         if not self.data.get("sessionSecret"):

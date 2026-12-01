@@ -100,6 +100,8 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .color-input { display: flex; gap: 8px; align-items: center; }
 .color-input input[type=color] { width: 44px; height: 34px; border: 1px solid var(--border); border-radius: 5px; background: var(--input); padding: 2px; cursor: pointer; }
 .color-input input[type=text] { width: 110px; }
+.color-input .swatch { width: 44px; height: 34px; border: 1px solid var(--border); border-radius: 5px; flex: none; }
+.color-input input[type=range] { width: 220px; max-width: 40vw; accent-color: var(--accent); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 5px; min-height: 36px; background: var(--input); border: 1px solid var(--border); border-radius: 5px; align-items: center; }
 .chip { display: inline-flex; align-items: center; gap: 5px; background: var(--accent-soft); color: var(--text); border-radius: 4px; padding: 2px 4px 2px 8px; font-size: 12.5px; }
 .chip button { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 0 3px; font-size: 15px; line-height: 1; }

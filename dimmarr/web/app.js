@@ -799,6 +799,15 @@ function fieldInput(f, value, onChange) {
   } else if (t === "number") {
     const g = h(`<div class="input-group"><input type="number" ${f.min != null ? `min="${f.min}"` : ""} ${f.max != null ? `max="${f.max}"` : ""} step="${f.step || 1}" value="${esc(value)}">${f.unit ? `<span class="unit">${esc(f.unit)}</span>` : ""}</div>`);
     $("input", g).oninput = e => onChange(e.target.value === "" ? f.default : Number(e.target.value)); w.appendChild(g);
+  } else if (t === "color" && f.mono) {     // a gray: one slider from black to white
+    const level = v => Math.max(...[1, 3, 5].map(i => parseInt(v.slice(i, i + 2), 16)));
+    const hex = n => "#" + n.toString(16).padStart(2, "0").toUpperCase().repeat(3);
+    const g = h(`<div class="color-input"><span class="swatch" style="background:${esc(value)}"></span><input type="range" min="0" max="255" value="${level(value)}" aria-label="${esc(f.label)}"><input type="text" value="${esc(value)}" maxlength="7"></div>`);
+    const [sw, sl, tx] = [$(".swatch", g), ...$$("input", g)];
+    const set = (v, from) => { sw.style.background = v; if (from !== sl) sl.value = level(v); if (from !== tx) tx.value = v; onChange(v); };
+    sl.oninput = () => set(hex(Number(sl.value)), sl);
+    tx.oninput = () => { if (/^#[0-9a-f]{6}$/i.test(tx.value)) set(hex(level(tx.value)), null); };
+    w.appendChild(g);
   } else if (t === "color") {
     const g = h(`<div class="color-input"><input type="color" value="${esc(value)}"><input type="text" value="${esc(value)}" maxlength="7"></div>`);
     const [cp, tx] = $$("input", g);

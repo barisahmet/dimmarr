@@ -147,9 +147,10 @@ DOCS = {
     "brightNits": ("Scenes this bright or brighter get the brightest color.",
         "Between Dark Scene and Bright Scene the color changes gradually. Lower this if subtitles in normal "
         "scenes look too gray."),
-    "darkColor": ("The color of a line in the darkest scenes.",
+    "darkColor": ("The gray a line gets in the darkest scenes.",
         "Pick a gray you can still read comfortably on your screen. Darker is easier on the eyes in a dark room "
-        "and harder to read. The preview below shows the whole range."),
+        "and harder to read. The preview below shows the whole range.\n\n"
+        "It is always a gray: dimming changes how bright a line is, not its color."),
     "brightColor": ("The color of a line in bright scenes.",
         "With white, bright scenes look exactly as they did before Dimmarr."),
     "curve": ("How the color goes from darkest to brightest.",
