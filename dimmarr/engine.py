@@ -342,12 +342,12 @@ def _measure_parts(mode, path, cfg, tmpdir, parts, skip="noref"):
         return None, err
     return [x for r in results for x in r], None
 
-def measure(path, cfg, tmpdir, duration=0.0, v=None):
+def measure(path, cfg, tmpdir, duration=0.0, v=None, how=None):
     """brightness timeline of a video: (t0, step, [average luma per sample]).
     With a hardware decoder, long videos are measured in several parts at once (Parallel Decoders): a GPU
     decodes one stream only so fast, but several at the same time."""
     step = 1.0 / int(cfg["sampleFps"])
-    quick = quick_measuring(cfg, v)
+    quick = (how or measure_how(cfg, v)) != "full"     # how: decided by the caller together with the cache name
     skip = "nokey" if quick else "noref"
     n_parts = max(1, int(cfg.get("decoders", 1)))
     whole = [(None, None)]
@@ -392,27 +392,38 @@ def measure(path, cfg, tmpdir, duration=0.0, v=None):
             last = y
     return 0.0, step, ys
 
-def _luma_variant(v, cfg):
+def _luma_variant(v, cfg, how=None):
     """what a measurement depends on besides the file: the picture format and how it was measured"""
     ident = "|".join(str(x) for x in (v.get("codec_name"), v.get("width"), v.get("height"), v.get("pix_fmt")))
     if int(cfg["sampleFps"]) != 4 or int(cfg["sampleWidth"]) != 480:
         ident += f"|{cfg['sampleFps']}|{cfg['sampleWidth']}"
-    if quick_measuring(cfg, v):
+    if (how or measure_how(cfg, v)) != "full":
         ident += "|keys"               # a quick measurement is not reused when thorough measuring is asked for
     return ident
 
-def luma_key(path, v, cfg):
-    return hashlib.sha1(f"{path}|{_luma_variant(v, cfg)}".encode()).hexdigest()
+def luma_key(path, v, cfg, how=None):
+    return hashlib.sha1(f"{path}|{_luma_variant(v, cfg, how)}".encode()).hexdigest()
 
-def _luma_file(path, v, cfg, state_dir):
+def _luma_file(path, v, cfg, state_dir, how=None):
     d = os.path.join(state_dir, "luma"); os.makedirs(d, exist_ok=True)
-    return os.path.join(d, luma_key(path, v, cfg) + ".bin")
+    return os.path.join(d, luma_key(path, v, cfg, how) + ".bin")
 
-def _luma_link(v, cfg, state_dir, vsig):
+def _luma_link(v, cfg, state_dir, vsig, how=None):
     """a note 'the file with this identity was measured under that name': a renamed video (same size, time and
     inode) finds its measurement again instead of being measured a second time"""
     d = os.path.join(state_dir, "luma", "by-file"); os.makedirs(d, exist_ok=True)
-    return os.path.join(d, hashlib.sha1(f"{vsig}|{_luma_variant(v, cfg)}".encode()).hexdigest())
+    return os.path.join(d, hashlib.sha1(f"{vsig}|{_luma_variant(v, cfg, how)}".encode()).hexdigest())
+
+def _fingerprint(path):
+    """a quick check that two paths hold the same video: the first and the last 64 KB (size, time and inode can
+    match by accident on different disks)"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(65536)
+            f.seek(max(0, os.path.getsize(path) - 65536))
+            return hashlib.sha1(head + f.read(65536)).hexdigest()
+    except OSError:
+        return None
 
 def _luma_read(f):
     hdr, body = zlib.decompress(slurp(f, "rb")).split(b"\n", 1)
@@ -426,17 +437,20 @@ def _luma_write(f, h, body):
 def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0):
     """brightness timeline; the cache is only used for the exact file it was measured on (or Dimmarr's remuxes of
     it), so a replaced video (an upgrade with the same resolution) is measured again"""
-    f = _luma_file(path, v, cfg, state_dir)
-    link = _luma_link(v, cfg, state_dir, vsig) if vsig else None
+    how = measure_how(cfg, v)          # once: another worker may find a hardware decoder untrustworthy meanwhile
+    f = _luma_file(path, v, cfg, state_dir, how)
+    link = _luma_link(v, cfg, state_dir, vsig, how) if vsig else None
     if not os.path.exists(f) and link and os.path.exists(link):
-        old = os.path.join(os.path.dirname(f), slurp(link).strip() + ".bin")
-        if os.path.exists(old):
+        try:
+            old = os.path.join(os.path.dirname(f), slurp(link).strip() + ".bin")
             h, body = _luma_read(old)
-            if vsig in h.get("sigs", []):
+            if vsig in h.get("sigs", []) and h.get("fp") and h["fp"] == _fingerprint(path):
                 _luma_write(f, dict(h, path=path), body)
-                os.remove(old)
                 spit(link, os.path.basename(f)[:-4])
                 log.info("  the video was renamed; its brightness measurement is kept")
+                os.remove(old)
+        except (OSError, ValueError, zlib.error):
+            pass                       # gone meanwhile (another worker took it) or unreadable: measure
     if os.path.exists(f):
         h, body = _luma_read(f)
         if vsig in h.get("sigs", []):
@@ -446,10 +460,11 @@ def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0
     if not measure_ok:
         return None
     t = time.time()
-    s0, step, ys = measure(path, cfg, os.path.join(state_dir, "tmp"), duration, v)
+    s0, step, ys = measure(path, cfg, os.path.join(state_dir, "tmp"), duration, v, how)
     a = array.array("H", [min(65535, round(y * 100)) for y in ys])
     ys = [y / 100 for y in a]          # exactly what the cache returns -> same colors next time
-    _luma_write(f, {"t0": s0, "step": step, "kind": luma_kind(v), "path": path, "sigs": [vsig]}, a.tobytes())
+    _luma_write(f, {"t0": s0, "step": step, "kind": luma_kind(v), "path": path, "sigs": [vsig],
+                    "fp": _fingerprint(path)}, a.tobytes())
     if link:
         spit(link, os.path.basename(f)[:-4])
     log.info("  measured %d samples in %.0fs", len(ys), time.time() - t)
@@ -461,6 +476,7 @@ def luma_add_sig(path, v, cfg, state_dir, new_sig):
     if os.path.exists(f) and new_sig:
         h, body = _luma_read(f)
         h["sigs"] = (h.get("sigs", []) + [new_sig])[-10:]
+        h["fp"] = _fingerprint(path)       # our remux changed the file's first and last bytes
         _luma_write(f, h, body)
         spit(_luma_link(v, cfg, state_dir, new_sig), os.path.basename(f)[:-4])
 
@@ -505,9 +521,11 @@ def _jumpy(cues, t0, step, ys, kind, cfg):
             spans.append([max(0.0, math.floor((a - t0) / step) * step + t0), b + step])
     return spans
 
-def refine(video, v, cfg, state_dir, luma, cues, kind):
+def refine(video, v, cfg, state_dir, luma, cues, kind, duration=0.0):
     """balanced measuring: decode the video for real where a line sits at a jump in brightness, and keep the
-    result in the measurement. Returns (the improved timeline, seconds of video that were decoded)."""
+    result in the measurement. Returns (the improved timeline, seconds of video that were decoded).
+    The closer look depends on which lines are asked about, so a language that is dimmed later can sharpen a
+    spot an earlier language was colored from; that one gets the better color the next time it is redone."""
     t0, step, ys, cached = luma
     f = _luma_file(video, v, cfg, state_dir)
     if not os.path.exists(f):
@@ -516,7 +534,7 @@ def refine(video, v, cfg, state_dir, luma, cues, kind):
     done = h.get("refined", [])
     ys = list(ys)
     tmpdir = os.path.join(state_dir, "tmp")
-    modes = measure_modes(cfg, v)
+    modes = [m for m in measure_modes(cfg, v) if m == "cpu" or _verify_hw(m, video, cfg, tmpdir, duration, v)]
     at_once = max(1, int(cfg.get("decoders", 1))) if modes[0] != "cpu" else 1
     decoded = 0.0
     for _ in range(20):                 # real samples can show a jump the key frames hid: look again until
@@ -1074,7 +1092,7 @@ def process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=l
                 luma, measure_s = measuring["luma"], measuring["seconds"]
             if how == "balanced":
                 tm = time.time()
-                luma, looked = refine(video, v, cfg, state_dir, luma, cues, kind)
+                luma, looked = refine(video, v, cfg, state_dir, luma, cues, kind, finfo["duration"])
                 if looked:
                     measure_s = round((measure_s or 0) + time.time() - tm, 1)
             t0, step, ys, cached = luma

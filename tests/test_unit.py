@@ -336,19 +336,28 @@ class ReviewFixes(unittest.TestCase):
         self.assertIsNone(E.load_or_measure("/x.mkv", v, c, self.d, "B", measure_ok=False), "replaced video: not reused")
         E.luma_add_sig("/x.mkv", v, c, self.d, "B")
         self.assertEqual(E.load_or_measure("/x.mkv", v, c, self.d, "B")[2], [1.0, 2.0], "our own remux keeps it")
-        # renamed by Sonarr/Radarr: the same file (same identity) under a new path keeps its measurement
-        self.assertEqual(E.load_or_measure("/renamed/y.mkv", v, c, self.d, "B", measure_ok=False)[2], [1.0, 2.0])
-        self.assertFalse(os.path.exists(f), "moved to the new name, not copied")
-        self.assertIsNone(E.load_or_measure("/other/z.mkv", v, c, self.d, "C", measure_ok=False), "another file: nothing")
-        self.assertIsNone(E.load_or_measure("/renamed2/y.mkv", dict(v, width=1280), c, self.d, "B", measure_ok=False),
+        # renamed by Sonarr/Radarr: the same file (same identity, same content) under a new path keeps its measurement
+        a, b2, other = (os.path.join(self.d, n) for n in ("a.mkv", "renamed.mkv", "other.mkv"))
+        with open(a, "wb") as fh: fh.write(b"video" * 1000)
+        with open(other, "wb") as fh: fh.write(b"OTHER" * 1000)
+        fa = E._luma_file(a, v, c, self.d)
+        E._luma_write(fa, {"t0": 0, "step": .25, "kind": "sdr", "path": a, "sigs": ["S"], "fp": E._fingerprint(a)},
+                      array.array("H", [100, 200]).tobytes())
+        E.spit(E._luma_link(v, c, self.d, "S"), os.path.basename(fa)[:-4])
+        self.assertIsNone(E.load_or_measure(other, v, c, self.d, "S", measure_ok=False),
+                          "same size, time and inode by accident (another disk), other content: not taken")
+        os.rename(a, b2)
+        self.assertEqual(E.load_or_measure(b2, v, c, self.d, "S", measure_ok=False)[2], [1.0, 2.0])
+        self.assertFalse(os.path.exists(fa), "moved to the new name, not copied")
+        self.assertIsNone(E.load_or_measure(b2, dict(v, width=1280), c, self.d, "S", measure_ok=False),
                           "another picture format: nothing")
+        f2 = E._luma_file(b2, v, c, self.d)
         # housekeeping: only measurements of videos that are really gone, and only old ones
-        f2 = E._luma_file("/renamed/y.mkv", v, c, self.d)
-        self.assertEqual(E.luma_tidy(self.d, lambda p: True), 0, "fresh: kept")
+        self.assertEqual(E.luma_tidy(self.d, lambda p: p == b2), 0, "fresh: kept")
         old = time.time() - 40 * 86400; os.utime(f2, (old, old))
         self.assertEqual(E.luma_tidy(self.d, lambda p: False), 0, "the share is only unmounted: kept")
-        self.assertEqual(E.luma_tidy(self.d, lambda p: True), 1)
-        self.assertEqual(os.listdir(os.path.join(self.d, "luma", "by-file")), [], "notes that lead nowhere are removed")
+        self.assertEqual(E.luma_tidy(self.d, lambda p: p == b2), 1)
+        self.assertFalse(os.path.exists(E._luma_link(v, c, self.d, "S")), "notes that lead nowhere are removed")
     def test_timing_tolerance(self):
         ys = [16.0] * 40 + [235.0] * 40                    # dark for 10 s, then bright (4 samples per second)
         cues = [(8.0, 9.5, "ends just before the cut"), (2.0, 3.0, "deep in the dark part")]
