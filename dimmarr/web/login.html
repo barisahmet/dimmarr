@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Login - Dimmarr</title>
+<link rel="icon" href="__URL_BASE__/static/logo.svg" type="image/svg+xml">
+<style>
+  :root { --bg1: #15121f; --bg2: #2a2154; --card: rgba(30, 27, 44, .86); --text: #ece9f7; --muted: #a39fb8;
+          --accent: #8f7cff; --accent2: #6d5ce0; --err: #ff6b7a; --input: #191624; --border: #3a3552; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+         color: var(--text); background: radial-gradient(1200px 700px at 80% -10%, #4b3aa6 0%, transparent 60%),
+         radial-gradient(900px 600px at -10% 110%, #2b2266 0%, transparent 55%), linear-gradient(160deg, var(--bg2), var(--bg1));
+         display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .stars { position: fixed; inset: 0; pointer-events: none; opacity: .5;
+           background-image: radial-gradient(1px 1px at 20% 30%, #fff 50%, transparent 51%), radial-gradient(1px 1px at 70% 20%, #fff 50%, transparent 51%),
+           radial-gradient(1px 1px at 40% 70%, #ddd 50%, transparent 51%), radial-gradient(1.5px 1.5px at 85% 60%, #fff 50%, transparent 51%),
+           radial-gradient(1px 1px at 10% 85%, #ccc 50%, transparent 51%), radial-gradient(1px 1px at 55% 45%, #eee 50%, transparent 51%); }
+  .card { position: relative; width: 100%; max-width: 380px; background: var(--card); border: 1px solid var(--border);
+          border-radius: 16px; padding: 36px 32px 28px; backdrop-filter: blur(12px); box-shadow: 0 30px 80px rgba(0,0,0,.45); }
+  .brand { display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 26px; }
+  .brand img { width: 68px; height: 68px; filter: drop-shadow(0 8px 24px rgba(143,124,255,.45)); }
+  .brand h1 { margin: 0; font-size: 26px; letter-spacing: .5px; font-weight: 700; }
+  .brand p { margin: 0; color: var(--muted); font-size: 13px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 14px 0 6px; }
+  input[type=text], input[type=password] { width: 100%; padding: 11px 13px; border-radius: 9px; border: 1px solid var(--border);
+          background: var(--input); color: var(--text); font-size: 15px; outline: none; transition: border-color .15s, box-shadow .15s; }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(143,124,255,.25); }
+  .row { display: flex; align-items: center; gap: 8px; margin: 16px 0 20px; color: var(--muted); font-size: 14px; }
+  .row input { accent-color: var(--accent); width: 16px; height: 16px; }
+  button { width: 100%; padding: 12px; border: 0; border-radius: 9px; font-size: 15px; font-weight: 600; color: #fff; cursor: pointer;
+           background: linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow: 0 8px 24px rgba(109,92,224,.35); }
+  button:hover { filter: brightness(1.08); }
+  .error { display: none; margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: rgba(255,107,122,.12);
+           color: var(--err); font-size: 14px; border: 1px solid rgba(255,107,122,.35); }
+  .foot { text-align: center; margin-top: 18px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="stars"></div>
+<form class="card" method="post" action="__URL_BASE__/login">
+  <div class="brand">
+    <img src="__URL_BASE__/static/logo.svg" alt="">
+    <h1>Dimmarr</h1>
+    <p>Subtitles that dim with the scene</p>
+  </div>
+  <label for="username">Username</label>
+  <input type="text" id="username" name="username" autocomplete="username" autofocus required>
+  <label for="password">Password</label>
+  <input type="password" id="password" name="password" autocomplete="current-password" required>
+  <div class="row"><input type="checkbox" id="rememberMe" name="rememberMe" value="1" checked><label for="rememberMe" style="margin:0">Remember me</label></div>
+  <input type="hidden" name="returnUrl" id="returnUrl">
+  <button type="submit">Log in</button>
+  <div class="error" id="error"></div>
+  <div class="foot">v__VERSION__</div>
+</form>
+<script>
+  const p = new URLSearchParams(location.search);
+  document.getElementById("returnUrl").value = p.get("returnUrl") || "/";
+  const e = p.get("error");
+  if (e) {
+    const el = document.getElementById("error");
+    el.textContent = e === "locked" ? "Too many attempts. Try again in a few minutes." : "Incorrect username or password.";
+    el.style.display = "block";
+  }
+</script>
+</body>
+</html>

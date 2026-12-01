@@ -1,0 +1,28 @@
+services:
+  dimmarr:
+    image: ghcr.io/barisahmet/dimmarr:latest
+    container_name: dimmarr
+    environment:
+      - PUID=1000              # the user that owns your media files (same as Sonarr/Radarr)
+      - PGID=1000
+      - TZ=Etc/UTC
+    volumes:
+      - ./config:/config
+      - /path/to/tv:/tv            # use the same paths Sonarr/Radarr/Bazarr use
+      - /path/to/movies:/movies
+    ports:
+      - 7979:7979
+    restart: unless-stopped
+
+    # NVIDIA GPU (optional, much faster): needs the NVIDIA Container Toolkit on the host
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+    # Intel / AMD (optional): then choose VAAPI in Settings → Processing
+    # devices:
+    #   - /dev/dri:/dev/dri

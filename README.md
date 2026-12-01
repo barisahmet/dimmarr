@@ -1,0 +1,235 @@
+<p align="center"><img src="dimmarr/web/logo.svg" width="96" alt="Dimmarr"></p>
+<h1 align="center">Dimmarr</h1>
+<p align="center"><b>Subtitles that dim with the scene.</b></p>
+
+<p align="center"><img src="docs/demo.gif" alt="Subtitles changing color with the scene: gray in a dark hut, white over a sunny city, gray again at night" width="720"></p>
+
+Have bright subtitles ever bothered you in a dark scene?
+
+The room is dark, the movie is dark, your eyes have adjusted, and then a line of pure white text lights up the
+bottom of the screen. On an OLED or an HDR TV it's like someone switched on a flashlight. You squint, you look away,
+and the next line does it again.
+
+Dimmarr fixes that. It looks at how bright the picture is behind every subtitle line and gives the line a matching
+color. In a dark scene the text is a soft gray. In daylight it's white, the way it always was. You still read every
+word; it just stops glowing at you.
+
+<p align="center"><img src="docs/before-after.jpg" alt="The same dark scene: a white subtitle on the left, a dimmed gray subtitle on the right" width="900"></p>
+
+It works the way Sonarr and Radarr do. You set it up once and forget about it: every new episode or movie, and
+every subtitle Bazarr downloads later, gets dimmed by itself. For the library you already have, there's
+**Mass Apply**.
+
+## What you get
+
+- **Any language.** Dimmarr dims whatever language Bazarr or the release brings. If you'd rather, only your own
+  languages.
+- **Subtitles from anywhere.** Files next to the video, in a `Subs` folder, or wherever Bazarr puts them. Text
+  tracks inside the video work too.
+- **Your player stays in charge.** The result is a normal SRT with a color and bold, nothing else. The font and
+  the size still come from Plex, Kodi, or whatever you watch on.
+- **Your video is safe.** Out of the box, Dimmarr writes a small subtitle file next to the video and doesn't touch
+  the video at all.
+- **You choose where it goes.** If you'd rather have it as a track inside the MKV, or straight over the original
+  subtitle, that's one setting. Overwriting keeps a backup, and **Undo Dimming** puts everything back.
+- **It understands HDR.** Brightness is measured in real light (nits) for SDR, HDR10, HLG and Dolby Vision, so a
+  dark HDR scene counts as dark and a bright one as bright.
+- **It gets along with Plex.** It tells Plex about the change, switches your subtitle to the dimmed one, waits
+  while Plex is busy, and never touches a file someone is watching.
+- **It runs on small machines.** No graphics card needed. Work on your existing library runs in the background
+  at the lowest priority, so nobody's stream stutters, and a new download always goes first. With an NVIDIA card
+  a two-hour 4K movie is measured in about a minute.
+
+## Install
+
+Docker Compose is the easy way. Save this as `docker-compose.yml` (it's also in the repo as
+[docker-compose.example.yml](docker-compose.example.yml)):
+
+```yaml
+services:
+  dimmarr:
+    image: ghcr.io/barisahmet/dimmarr:latest
+    container_name: dimmarr
+    environment:
+      - PUID=1000              # the user that owns your media files (same as Sonarr/Radarr)
+      - PGID=1000
+      - TZ=Etc/UTC
+    volumes:
+      - ./config:/config
+      - /path/to/tv:/tv            # use the same paths Sonarr/Radarr/Bazarr use
+      - /path/to/movies:/movies
+    ports:
+      - 7979:7979
+    restart: unless-stopped
+
+    # NVIDIA GPU (optional, much faster): needs the NVIDIA Container Toolkit on the host
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+    # Intel / AMD (optional): then choose VAAPI in Settings → Processing
+    # devices:
+    #   - /dev/dri:/dev/dri
+```
+
+```sh
+docker compose up -d
+```
+
+Then open `http://<your-server>:7979`.
+
+On **Unraid**, use the template in [templates/dimmarr.xml](templates/dimmarr.xml).
+
+| Variable | What it does |
+|---|---|
+| `PUID` / `PGID` | The user and group Dimmarr runs as. Use the same as Sonarr and Radarr, so it's allowed to write next to your videos. |
+| `TZ` | Your time zone, for the times in logs and history. |
+| `UMASK` | Optional. The default is `022`. |
+
+Two things that save trouble later:
+
+- **Use the same paths as your other apps.** If Sonarr sees your series at `/tv`, give Dimmarr `/tv` too. Then
+  everything matches by itself. If you can't, every connection has a *Path Mappings* setting for it.
+- **There's no password at first.** That's fine at home. If Dimmarr can be reached from outside, turn on the
+  login under **Settings → General → Authentication**.
+
+## Setup
+
+It takes about five minutes.
+
+1. **Connect Sonarr and Radarr** (Settings → Connections). Enter the URL and the API key. Dimmarr takes over
+   their library folders, and the **Add to Sonarr / Radarr** button makes them tell Dimmarr about new files the
+   moment they arrive.
+2. **Connect Bazarr.** URL and API key again. From then on, every subtitle Bazarr downloads is dimmed about a
+   minute later. You don't have to change anything in Bazarr.
+3. **Connect Plex** if you use it. With the URL and your token, Plex shows the dimmed subtitle right away and
+   switches to it for you.
+4. **Choose your languages** (Settings → Subtitles) and where the dimmed subtitle should go.
+5. **Run Mass Apply** once, for everything you already have.
+
+You don't need any of the connections. Without them, add your folders under **Settings → Media Management** and
+Dimmarr checks them on a schedule.
+
+Every setting has a line that says what it's for. The **?** next to it tells you the rest.
+
+## How it works
+
+1. Dimmarr goes through the video once and notes how bright the picture is. With a graphics card it looks at
+   four frames of every second; without one it looks at the key frames, the full pictures a video stores every
+   few seconds, which is about ten times less work. This is the slow part, and it only happens once per video;
+   the result is a few kilobytes in `config/luma`.
+2. For each subtitle line, it takes the brightness of the scene while that line is on screen, in nits.
+3. A scene at **0.15 nits** or darker gets the darkest color (`#484848`). A scene at **8 nits** or brighter gets
+   white. In between, the color follows the way eyes see brightness. Lines right after each other can't jump
+   too far apart, so the text never flickers on fast cuts.
+4. It writes the result where you asked:
+
+| Output | What happens | Good for |
+|---|---|---|
+| **External file** (the default) | `Movie.en.dimmed.srt` next to the video. The video isn't touched. | Almost everyone. Nothing is rewritten, so it's quick and Plex has nothing to analyse again |
+| **Overwrite original** | The dimmed subtitle replaces the original, and the original goes to `config/backups`. | Having just one subtitle per language in your player |
+| **Embedded track** | A new track inside the MKV, called *Dimmed*, next to the original. The video file is written again. | Keeping everything in one file |
+
+New downloads and Mass Apply each have their own setting, and you can choose again for every run.
+
+All of these numbers and colors are settings. The Dimming page shows a live preview while you change them, and
+every file has a **Preview** button that draws the brightness of the whole movie with the color of each line.
+
+Changed your mind? **Undo Dimming** (on a movie or series page, or in Mass Apply) removes what Dimmarr added and
+puts overwritten originals back.
+
+## Questions
+
+**Does Dimmarr change my video files?**
+Not unless you ask it to. The default is a separate subtitle file. If you choose *Embedded track*, Dimmarr adds a
+subtitle track and nothing else: picture and sound are copied bit for bit, never re-encoded. Before the new file
+takes the place of the old one, Dimmarr checks that every video and audio stream is still there, that the length
+and size are right and that Dolby Vision is intact. If anything looks off, the original stays.
+
+**Which players show the colors?**
+Any player that respects colors in SRT subtitles. Plex, Kodi, VLC and mpv do. If yours ignores them, switch the
+format to ASS in Settings → Subtitles.
+
+**Do I need a graphics card?**
+No. Without one, Dimmarr measures from a video's key frames, which takes a few minutes per movie on a decent
+processor and longer on a small NAS. It does that at low priority and with half of your cores at most. With an
+NVIDIA card (or Intel/AMD graphics through VAAPI) it reads every frame instead, and a two-hour 4K movie still
+takes only about a minute.
+
+**What about PGS or VobSub subtitles?**
+Those are pictures of text, not text, so there's nothing to recolor. Dimmarr skips them.
+
+**The subtitle timing is a little off. Does that matter?**
+The colors follow the timing in the subtitle file. If Bazarr syncs subtitles for you, Dimmarr always works on
+the synced file, and if you sync one again later, it's colored again. An offset you set in your player only moves
+the text on screen; Dimmarr can't see it. Within a scene that changes nothing. Only a line right at a cut
+between a dark and a bright shot can end up with the color of the other shot.
+
+**What happens when Sonarr upgrades or deletes a file?**
+An upgraded video is measured and dimmed again. Backups follow renames, and when a video is deleted, its backup
+goes too.
+
+**Does it work with Jellyfin or Emby?**
+The dimmed subtitles are ordinary tracks and files, so any player and server can use them. The extras in the
+Plex connection (refreshing, selecting the subtitle, waiting while Plex is busy) are for Plex only.
+
+**MP4, AVI and friends?**
+They work, with an external file. Only MKV can take a new track inside the video.
+
+## Updating and backing up
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+Dimmarr tells you under **System → Updates** when there's a new version; it never updates by itself.
+Everything it knows is in the `config` folder. **System → Backup** downloads the important part as a ZIP:
+settings, database, and the originals of subtitles you overwrote.
+
+## API
+
+Everything the web UI does goes through `/api/v1`. Send your API key (Settings → General) in the `X-Api-Key`
+header.
+
+| Endpoint | |
+|---|---|
+| `POST /api/v1/command` | `{"name": "process", "paths": [...], "output": "external"}`<br>`{"name": "massapply", "languages": ["en"], "mode": "missing", "output": "overwrite"}`<br>`{"name": "undo", "paths": [...]}`<br>`{"name": "scan"}` |
+| `GET /api/v1/queue` · `history` | What's waiting and what was done |
+| `GET /api/v1/system/status` · `system/health` · `system/logs?level=warning` | How Dimmarr is doing |
+| `POST /api/v1/webhook/sonarr` · `radarr` | Where Sonarr and Radarr report new files (`?apikey=`) |
+| `POST /api/v1/webhook/bazarr` | `video=<path>` dims one video now, for Bazarr's custom post-processing |
+
+## Development
+
+```sh
+python3 -m dimmarr --config ./config          # needs Python 3.10+, ffmpeg and ffprobe
+python3 -m unittest tests/test_unit.py tests/test_e2e.py
+docker build -t dimmarr .
+```
+
+There's nothing to install besides Python and ffmpeg, and the UI is plain JavaScript without a build step.
+[CONTRIBUTING.md](CONTRIBUTING.md) shows you around the code.
+
+## Built with AI
+
+Dimmarr's code was written with an AI coding assistant (Claude, by Anthropic). I decided what it should do and
+how it should behave, and I run it on my own library of several thousand movies and episodes. Everything that
+touches your files is covered by automated tests, including runs on real HDR10 and Dolby Vision clips.
+
+If that makes you cautious, that's fair. The default output never touches a video, and **Undo Dimming** removes
+everything Dimmarr added.
+
+## Credits
+
+The demo uses [Sintel](https://durian.blender.org/), © copyright Blender Foundation | durian.blender.org, licensed
+under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), with the English subtitles from the official
+release. The clips are shortened and have subtitles drawn on them. The subtitle colors and brightness values you
+see are Dimmarr's real output with the default settings.
+
+## License
+
+[GPL-3.0](LICENSE)

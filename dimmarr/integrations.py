@@ -1,0 +1,348 @@
+"""Sonarr, Radarr, Bazarr and Plex over their HTTP APIs (API key / token), standard library only."""
+import json, logging, os, re, ssl, time, urllib.error, urllib.parse, urllib.request
+from xml.etree import ElementTree
+
+from . import languages as L
+
+log = logging.getLogger("dimmarr.connections")
+UA = "Dimmarr"
+
+def http(method, url, headers=None, params=None, body=None, timeout=20, raw=False, verify=True):
+    if params:
+        url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
+    data = None
+    h = {"User-Agent": UA, "Accept": "application/json"}
+    h.update(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode(); h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=h, method=method)
+    ctx = None
+    if url.startswith("https") and not verify:
+        ctx = ssl._create_unverified_context()      # explicitly allowed per connection (self-signed)
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        b = r.read()
+        return b if raw else (json.loads(b) if b.strip() else None)
+
+def map_path(p, mappings, to_local=True):
+    """remote (what the app sees) <-> local (what Dimmarr sees), longest prefix wins"""
+    if not p:
+        return p
+    pairs = [(m["remote"], m["local"]) if to_local else (m["local"], m["remote"]) for m in mappings or []]
+    for a, b in sorted(pairs, key=lambda x: -len(x[0])):
+        a_ = a.rstrip("/")
+        if p == a_ or p.startswith(a_ + "/"):
+            return b.rstrip("/") + p[len(a_):]
+    return p
+
+def friendly(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return {401: "Unauthorized - check the API key", 403: "Forbidden - check the API key",
+                404: "Not found - check the URL"}.get(e.code, f"HTTP {e.code}")
+    if isinstance(e, urllib.error.URLError):
+        return f"Cannot connect: {e.reason}"
+    return str(e)
+
+
+class Arr:
+    """Sonarr (v3 API) and Radarr (v3 API)"""
+    def __init__(self, kind, conf):
+        self.kind, self.c = kind, conf
+        self.base = conf["url"].rstrip("/")
+
+    def get(self, endpoint, **params):
+        return http("GET", f"{self.base}/api/v3/{endpoint}", {"X-Api-Key": self.c["apiKey"]}, params,
+                    verify=self.c.get("verifySsl", True))
+
+    def test(self):
+        s = self.get("system/status")
+        app = s.get("appName", "").lower()
+        if app and app != self.kind:
+            raise RuntimeError(f"That is {s.get('appName')}, not {self.kind.title()}")
+        return f"{s.get('appName', self.kind.title())} {s.get('version', '')}"
+
+    def root_folders(self):
+        return [map_path(r["path"].rstrip("/"), self.c["pathMappings"]) for r in self.get("rootfolder")]
+
+    def items(self):
+        """series / movies: [{id, title, year, path, poster}]"""
+        data = self.get("series" if self.kind == "sonarr" else "movie")
+        out = []
+        for x in data:
+            p = x.get("path")
+            if not p:
+                continue
+            out.append({"id": x["id"], "title": x.get("title", ""), "sortTitle": x.get("sortTitle") or x.get("title", ""),
+                        "year": x.get("year"), "path": map_path(p.rstrip("/"), self.c["pathMappings"]),
+                        "status": x.get("status", ""), "network": x.get("network") or x.get("studio") or ""})
+        return out
+
+    def poster(self, item_id):
+        return http("GET", f"{self.base}/api/v3/mediacover/{item_id}/poster-250.jpg", {"X-Api-Key": self.c["apiKey"]},
+                    raw=True, timeout=30, verify=self.c.get("verifySsl", True))
+
+    def webhook_events(self):
+        """the events Dimmarr listens to: new/upgraded/renamed files, and deletions (to drop backups)"""
+        if self.kind == "sonarr":
+            return {"onDownload", "onUpgrade", "onRename", "onEpisodeFileDelete", "onSeriesDelete"}
+        return {"onDownload", "onUpgrade", "onRename", "onMovieFileDelete", "onMovieDelete"}
+
+    def webhook_installed(self, url_prefix):
+        return next((n for n in self.get("notification") if any(
+            f.get("name") == "url" and str(f.get("value", "")).startswith(url_prefix) for f in n.get("fields", []))), None)
+
+    def add_webhook(self, dimmarr_url, api_key):
+        url = f"{dimmarr_url.rstrip('/')}/api/v1/webhook/{self.kind}?apikey={api_key}"
+        cur = self.webhook_installed(f"{dimmarr_url.rstrip('/')}/api/v1/webhook/{self.kind}")
+        if cur:
+            missing = [k for k in self.webhook_events() if k in cur and not cur[k]]
+            if not missing:
+                return "already installed"
+            for k in missing:
+                cur[k] = True
+            http("PUT", f"{self.base}/api/v3/notification/{cur['id']}", {"X-Api-Key": self.c["apiKey"]}, body=cur,
+                 verify=self.c.get("verifySsl", True))
+            return "updated"
+        schema = next(s for s in self.get("notification/schema") if s["implementation"] == "Webhook")
+        for f in schema["fields"]:
+            if f["name"] == "url":
+                f["value"] = url
+            elif f["name"] == "method":
+                f["value"] = 1          # POST
+        body = dict(schema, name="Dimmarr", tags=[])
+        for k in list(body):
+            if k.startswith("on") and isinstance(body[k], bool):
+                body[k] = k in self.webhook_events()
+        http("POST", f"{self.base}/api/v3/notification", {"X-Api-Key": self.c["apiKey"]}, body=body,
+             verify=self.c.get("verifySsl", True))
+        return "installed"
+
+    def deleted_from_webhook(self, payload):
+        """(files, folders) a Sonarr/Radarr delete event removed; upgrades are handled as downloads"""
+        ev = payload.get("eventType", "")
+        files, folders = [], []
+        if ev in ("EpisodeFileDelete", "MovieFileDelete"):
+            if payload.get("deleteReason", "").lower() == "upgrade":
+                return [], []
+            f = payload.get("episodeFile") or payload.get("movieFile") or {}
+            base = (payload.get("series") or {}).get("path") or (payload.get("movie") or {}).get("folderPath", "")
+            p = f.get("path") or (os.path.join(base, f["relativePath"]) if f.get("relativePath") and base else None)
+            if p:
+                files.append(p)
+        elif ev in ("SeriesDelete", "MovieDelete"):
+            d = (payload.get("series") or {}).get("path") or (payload.get("movie") or {}).get("folderPath")
+            if d:
+                folders.append(d)
+        m = self.c["pathMappings"]
+        return [map_path(p, m) for p in files], [map_path(p, m) for p in folders]
+
+    def renames_from_webhook(self, payload):
+        """[(old, new)] video paths of a Rename event"""
+        out = []
+        for f in payload.get("renamedEpisodeFiles") or payload.get("renamedMovieFiles") or []:
+            if f.get("previousPath") and f.get("path"):
+                out.append((map_path(f["previousPath"], self.c["pathMappings"]), map_path(f["path"], self.c["pathMappings"])))
+        return out
+
+    def files_from_webhook(self, payload):
+        """video paths in a Sonarr/Radarr webhook payload (Download/Upgrade/Rename)"""
+        out = []
+        if self.kind == "sonarr":
+            series = payload.get("series", {})
+            for f in payload.get("episodeFiles") or ([payload["episodeFile"]] if payload.get("episodeFile") else []):
+                p = f.get("path") or (os.path.join(series.get("path", ""), f["relativePath"]) if f.get("relativePath") else None)
+                if p:
+                    out.append(p)
+            for f in payload.get("renamedEpisodeFiles", []):
+                if f.get("path"):
+                    out.append(f["path"])
+        else:
+            movie = payload.get("movie", {})
+            f = payload.get("movieFile") or {}
+            p = f.get("path") or (os.path.join(movie.get("folderPath", ""), f["relativePath"]) if f.get("relativePath") else None)
+            if p:
+                out.append(p)
+            for f in payload.get("renamedMovieFiles", []):
+                if f.get("path"):
+                    out.append(f["path"])
+        return [map_path(p, self.c["pathMappings"]) for p in out]
+
+
+class Bazarr:
+    def __init__(self, conf):
+        self.c = conf
+        self.base = conf["url"].rstrip("/")
+
+    def get(self, endpoint, **params):
+        return http("GET", f"{self.base}/api/{endpoint}", {"X-API-KEY": self.c["apiKey"]}, params,
+                    verify=self.c.get("verifySsl", True))
+
+    def test(self):
+        d = self.get("system/status")["data"]
+        return f"Bazarr {d.get('bazarr_version', '')}"
+
+    def recent(self, length=50):
+        """newest subtitle events: [{key, video, subtitle, lang, ts, description}]"""
+        out = []
+        for kind in ("episodes", "movies"):
+            try:
+                data = self.get(f"{kind}/history", start=0, length=length).get("data", [])
+            except Exception as e:
+                log.debug("bazarr %s history: %s", kind, e)
+                continue
+            for h in data:
+                sub = h.get("subtitles_path")
+                if not sub:
+                    continue
+                key = f"{kind}|{h.get('sonarrEpisodeId') or h.get('radarrId')}|{sub}|{h.get('parsed_timestamp')}|{h.get('action')}"
+                out.append({"key": key, "kind": kind, "id": h.get("sonarrEpisodeId") or h.get("radarrId"),
+                            "subtitle": map_path(sub, self.c["pathMappings"]),
+                            "lang": L.normalize((h.get("language") or {}).get("code2")),
+                            "description": h.get("description", "")})
+        return out
+
+    def subtitle_folders(self):
+        """where Bazarr saves subtitles: (mode, [folders as Dimmarr sees them])
+        current = next to the video, relative = a folder name inside the video's folder, absolute = one path"""
+        g = self.get("system/settings").get("general", {})
+        mode, custom = g.get("subfolder") or "current", (g.get("subfolder_custom") or "").strip()
+        if mode == "relative" and custom:
+            return mode, [custom.strip("/")]
+        if mode == "absolute" and custom:
+            return mode, [map_path(custom.rstrip("/"), self.c["pathMappings"])]
+        return "current", []
+
+    def video_for(self, ev):
+        """the video file a history event belongs to (works for any Bazarr subtitle folder setting)"""
+        try:
+            if ev["kind"] == "episodes":
+                d = self.get("episodes", **{"episodeid[]": ev["id"]})["data"]
+            else:
+                d = self.get("movies", **{"radarrid[]": ev["id"]})["data"]
+            if d and d[0].get("path"):
+                return map_path(d[0]["path"], self.c["pathMappings"])
+        except Exception as e:
+            log.debug("bazarr lookup: %s", e)
+        return None
+
+
+class Plex:
+    def __init__(self, conf):
+        self.c = conf
+        self.base = conf["url"].rstrip("/")
+        self._sections = (0, [])
+
+    def req(self, method, endpoint, **params):
+        b = http(method, f"{self.base}{endpoint}", {"X-Plex-Token": self.c["token"], "Accept": "application/xml"},
+                 params, raw=True, verify=self.c.get("verifySsl", True))
+        return ElementTree.fromstring(b) if b and b.strip() else None
+
+    def test(self):
+        x = self.req("GET", "/identity")
+        y = self.req("GET", "/")
+        return f"Plex Media Server {x.get('version', '')} ({y.get('friendlyName', '')})"
+
+    def sections(self):
+        if time.time() - self._sections[0] > 300:
+            out = []
+            for d in self.req("GET", "/library/sections").findall("Directory"):
+                for loc in d.findall("Location"):
+                    out.append({"key": d.get("key"), "type": d.get("type"), "path": loc.get("path").rstrip("/")})
+            self._sections = (time.time(), out)
+        return self._sections[1]
+
+    def plex_path(self, local):
+        return map_path(local, self.c["pathMappings"], to_local=False)
+
+    def section_for(self, plex_path):
+        for s in self.sections():
+            if plex_path.startswith(s["path"] + "/"):
+                return s
+        return None
+
+    def item(self, local):
+        """(ratingKey, part id, [subtitle streams]) for a local file, or None"""
+        pp = self.plex_path(local)
+        sec = self.section_for(pp)
+        if not sec:
+            return None
+        t = {"show": 4, "movie": 1}.get(sec["type"])
+        if not t:
+            return None
+        x = self.req("GET", f"/library/sections/{sec['key']}/all", type=t, file=pp)
+        v = x.find("Video") if x is not None else None
+        if v is None:
+            return None
+        meta = self.req("GET", f"/library/metadata/{v.get('ratingKey')}")
+        for part in meta.iter("Part"):
+            if part.get("file") == pp:
+                subs = [s.attrib for s in part.findall("Stream") if s.get("streamType") == "3"]
+                return v.get("ratingKey"), part.get("id"), subs
+        return None
+
+    def refresh(self, local):
+        pp = self.plex_path(local)
+        sec = self.section_for(pp)
+        if sec:
+            self.req("GET", f"/library/sections/{sec['key']}/refresh", path=os.path.dirname(pp))
+
+    def selected_language(self, local):
+        it = self.item(local)
+        if not it:
+            return None
+        sel = [s for s in it[2] if s.get("selected") == "1"]
+        return L.normalize(sel[0].get("languageCode")) if sel else ""
+
+    @staticmethod
+    def stream_matches(s, t):
+        """t: {"file": basename} external file, {"index": n} / {"title": t} embedded track, {"any": True} any normal one"""
+        if "file" in t:
+            return os.path.basename(s.get("file") or "") == t["file"]
+        if "index" in t:
+            return not s.get("file") and s.get("index") == str(t["index"])
+        if "title" in t:
+            return not s.get("file") and s.get("title") == t["title"]
+        return s.get("forced") != "1"
+
+    def select_dimmed(self, local, targets, mode, prev_lang, preferred, attempts=12, wait=10):
+        """after a refresh: point the token account's subtitle choice at the dimmed track (targets: lang -> match)"""
+        langs = list(targets)
+        for _ in range(attempts):
+            time.sleep(wait)
+            it = self.item(local)
+            if not it:
+                continue
+            _, part, subs = it
+            dimmed = {}
+            for s in subs:                 # last wins (Dimmarr's tracks are appended)
+                l = L.normalize(s.get("languageCode"))
+                if l in targets and self.stream_matches(s, targets[l]):
+                    dimmed[l] = s
+            for l, t in targets.items():   # Plex versions that do not list the file of an external subtitle:
+                if l not in dimmed and t.get("new"):   # a file Dimmarr just added is the newest external one
+                    ext = [s for s in subs if L.normalize(s.get("languageCode")) == l and s.get("key")
+                           and not s.get("file") and s.get("forced") != "1"]
+                    if ext:
+                        dimmed[l] = max(ext, key=lambda s: int(s.get("id") or 0))
+            if not set(langs) & set(dimmed):
+                continue
+            target = None
+            if prev_lang and prev_lang in dimmed:
+                target = prev_lang
+            elif mode == "auto" and not prev_lang:
+                target = next((l for l in preferred if l in dimmed), None) or \
+                    (next(iter(dimmed)) if len(dimmed) == 1 else None)
+            if not target:
+                return None
+            s = dimmed[target]
+            if s.get("selected") != "1":
+                self.req("PUT", f"/library/parts/{part}", subtitleStreamID=s.get("id"), allParts=1)
+            return target
+        return None
+
+    def busy(self):
+        x = self.req("GET", "/activities")
+        return any(a.get("type", "").startswith(("media.", "library.")) for a in x.findall("Activity"))
+
+    def playing(self):
+        x = self.req("GET", "/status/sessions")
+        return {map_path(p.get("file"), self.c["pathMappings"]) for p in x.iter("Part") if p.get("file")}

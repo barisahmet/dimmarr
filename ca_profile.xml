@@ -1,0 +1,7 @@
+<CommunityApplications>
+  <Profile>
+    Dimmarr dims subtitles in dark scenes: it measures how bright the picture is behind every subtitle line and colors the line to match, so white text stops glowing at you on OLED and HDR screens. It works alongside Sonarr, Radarr, Bazarr and Plex. Questions and bug reports: https://github.com/barisahmet/dimmarr/issues
+  </Profile>
+  <Icon>https://raw.githubusercontent.com/barisahmet/dimmarr/main/docs/icon.png</Icon>
+  <WebPage>https://github.com/barisahmet/dimmarr</WebPage>
+</CommunityApplications>

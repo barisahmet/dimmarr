@@ -1,0 +1,508 @@
+"""Unit tests: no media, no GPU, no network. python3 -m unittest discover -s tests -p 'test_unit.py'"""
+import json, logging, os, shutil, sys, tempfile, threading, time, unittest
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from dimmarr import config as C, db as DBM, engine as E, integrations as I, languages as L, logs as LG, web as W
+
+def rd(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+def wr(p, s):
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+
+
+def cfg(**kw):
+    d = C.defaults()
+    d.update(kw)
+    return d
+
+class Languages(unittest.TestCase):
+    def test_normalize(self):
+        for x, want in [("tr", "tr"), ("TUR", "tr"), ("Turkish", "tr"), ("ger", "de"), ("deu", "de"), ("pt-BR", "pt"),
+                        ("pob", "pt"), ("es-419", "es"), ("chi", "zh"), ("zh-TW", "zh"), ("fre", "fr"), ("und", None),
+                        ("xx", None), ("", None), (None, None)]:
+            self.assertEqual(L.normalize(x), want, x)
+    def test_code3_is_bibliographic(self):
+        self.assertEqual(L.code3("de"), "ger"); self.assertEqual(L.code3("fr"), "fre"); self.assertEqual(L.code3("tr"), "tur")
+    def test_names(self):
+        self.assertEqual(L.name("es"), "Spanish")
+        self.assertTrue(any(x["code"] == "tr" for x in L.all_languages()))
+
+class Sidecars(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.v = os.path.join(self.d, "Show - S01E01.mkv")
+        wr(self.v, "")
+    def tearDown(self):
+        shutil.rmtree(self.d)
+    def touch(self, name, sub=None):
+        p = os.path.join(self.d, sub, name) if sub else os.path.join(self.d, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        wr(p, "")
+        return p
+    def test_parsing(self):
+        for n in ["Show - S01E01.tr.srt", "Show - S01E01.en.hi.srt", "Show - S01E01.es.forced.srt", "Show - S01E01.ger.ass",
+                  "Show - S01E01.hi.srt", "Show - S01E01.Turkish.srt", "Show - S01E01.tr.dimmed.srt", "Show - S01E01.srt",
+                  "Show - S01E01.pt-BR.vtt", "Other.tr.srt", "Show - S01E01.nfo", "Show - S01E01.Extended.en.srt", "Show - S01E01.Full.en.srt"]:
+            self.touch(n)
+        got = {os.path.basename(x["path"]): x for x in E.sidecars(self.v, cfg())}
+        self.assertEqual(got["Show - S01E01.tr.srt"]["lang"], "tr")
+        self.assertTrue(got["Show - S01E01.en.hi.srt"]["hi"]); self.assertEqual(got["Show - S01E01.en.hi.srt"]["lang"], "en")
+        self.assertTrue(got["Show - S01E01.es.forced.srt"]["forced"])
+        self.assertEqual(got["Show - S01E01.ger.ass"]["lang"], "de")
+        self.assertEqual(got["Show - S01E01.hi.srt"]["lang"], "hi", "lone .hi. is Hindi")
+        self.assertEqual(got["Show - S01E01.Turkish.srt"]["lang"], "tr")
+        self.assertTrue(got["Show - S01E01.tr.dimmed.srt"]["ours"])
+        self.assertIsNone(got["Show - S01E01.srt"]["lang"])
+        self.assertEqual(got["Show - S01E01.pt-BR.vtt"]["lang"], "pt")
+        self.assertNotIn("Other.tr.srt", got); self.assertNotIn("Show - S01E01.nfo", got)
+        self.assertNotIn("Show - S01E01.Extended.en.srt", got, "belongs to another video")
+        self.assertNotIn("Show - S01E01.Full.en.srt", got, "a flag before the language = another video's name")
+    def test_subfolders_and_absolute(self):
+        self.touch("Show - S01E01.fr.srt", "Subs")
+        absdir = tempfile.mkdtemp()
+        try:
+            open(os.path.join(absdir, "Show - S01E01.it.srt"), "w").close()
+            c = cfg(subtitleFolders=["Subs", absdir])
+            langs = {x["lang"] for x in E.sidecars(self.v, c)}
+            self.assertEqual(langs, {"fr", "it"})
+            self.assertEqual({x["lang"] for x in E.sidecars(self.v, cfg(subtitleFolders=[]))}, set())
+            # our own output is only recognised next to the video
+            open(os.path.join(absdir, "Show - S01E01.it.dimmed.srt"), "w").close()
+            self.assertFalse(any(x["ours"] for x in E.sidecars(self.v, c)))
+        finally:
+            shutil.rmtree(absdir)
+    def test_available_and_pick(self):
+        for n in ["Show - S01E01.tr.srt", "Show - S01E01.tr.hi.srt", "Show - S01E01.en.forced.srt"]:
+            self.touch(n)
+        info = {"streams": [
+            {"index": 0, "codec_type": "video"},
+            {"index": 2, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
+            {"index": 3, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "spa"}},
+            {"index": 4, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "tur", "title": "Dimmed", "DIMMARR": "1"}},
+            {"index": 5, "codec_type": "subtitle", "codec_name": "ass", "tags": {"language": "fre"}, "disposition": {"forced": 1}},
+            {"index": 6, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "tur"}},
+        ]}
+        c = cfg()
+        av = E.available(self.v, info, c)
+        self.assertEqual(sorted(av), ["en", "tr"], "PGS, forced and our own tracks are not originals")
+        kind, x = E.pick_source(av["tr"], c)
+        self.assertEqual((kind, os.path.basename(x["path"])), ("ext", "Show - S01E01.tr.srt"), "external, non-SDH first")
+        self.assertEqual(E.pick_source(av["tr"], cfg(sources="embedded_first"))[1]["index"], 6)
+        self.assertIsNone(E.pick_source({"ext": [], "emb": av["tr"]["emb"]}, cfg(sources="external_only")))
+        self.assertIn("fr", E.available(self.v, info, cfg(skipForced=False)))
+    def test_wanted(self):
+        self.assertTrue(E.wanted("es", cfg(), None))
+        c = cfg(languageMode="preferred", preferredLanguages=["tr"])
+        self.assertTrue(E.wanted("tr", c, None)); self.assertFalse(E.wanted("es", c, None))
+        self.assertTrue(E.wanted("es", c, ["es"]), "Mass Apply choice overrides")
+        self.assertTrue(E.wanted("es", c, ["all"]))
+    def test_is_ours(self):
+        c = cfg(trackTitle="Colored", legacyTitles=["Colored"])
+        self.assertTrue(E.is_ours({"codec_name": "subrip", "tags": {"title": "Colored", "language": "tur"}}, c), "legacy title")
+        self.assertFalse(E.is_ours({"codec_name": "hdmv_pgs_subtitle", "tags": {"title": "Colored"}}, c), "never an image track")
+        self.assertTrue(E.is_ours({"tags": {"DIMMARR": "1"}}, c))
+        self.assertFalse(E.is_ours({"codec_name": "subrip", "tags": {"title": "English SDH"}}, c))
+        c2 = cfg(trackTitle="{language}")
+        self.assertFalse(E.is_ours({"codec_name": "subrip", "tags": {"title": "English", "language": "eng"}}, c2),
+                         "an original that happens to have our title is not ours")
+
+SRT = "1\n00:00:01,000 --> 00:00:02,500\nMerhaba\n\n2\n00:00:03,000 --> 00:00:04,000\n<i>İki</i>\nsatır\n\n"
+
+class Text(unittest.TestCase):
+    def test_parse(self):
+        c = E.parse_srt(SRT)
+        self.assertEqual(c[0], (1.0, 2.5, "Merhaba")); self.assertEqual(c[1][2], "<i>İki</i>\nsatır")
+        t = "﻿1\r\n00:00:01.5 --> 00:00:02.25\r\nA\r\n\r\n2\r\n00:01:00,000 --> 00:01:01,000\r\nB\r\n"
+        self.assertEqual([(round(a, 3), round(b, 3), x) for a, b, x in E.parse_srt(t)], [(1.5, 2.25, "A"), (60.0, 61.0, "B")])
+    def test_encodings(self):
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".srt") as f:
+            f.write("ğüşıöç ĞÜŞİÖÇ".encode("cp1254"))
+        try:
+            enc = cfg()["encodings"]
+            self.assertEqual(E.read_text(f.name, enc, "tr"), "ğüşıöç ĞÜŞİÖÇ", "the language says which old encoding")
+            self.assertEqual(E.read_text(f.name, ["cp1254"]), "ğüşıöç ĞÜŞİÖÇ", "an encoding from the settings goes first")
+            self.assertNotEqual(E.read_text(f.name, enc, "en"), "ğüşıöç ĞÜŞİÖÇ")
+            for text, codec, lang in (("Привет, мир", "cp1251", "ru"), ("Γειά σου", "cp1253", "el"), ("こんにちは", "cp932", "ja"),
+                                      ("Zażółć gęślą", "cp1250", "pl"), ("naïve café", "cp1252", "fr"), ("ğüş", "utf-16", "tr"),
+                                      ("ğüş", "utf-8-sig", "en")):
+                with open(f.name, "wb") as g:
+                    g.write(text.encode(codec))
+                self.assertEqual(E.read_text(f.name, enc, lang), text, codec)
+        finally:
+            os.remove(f.name)
+    def test_clean(self):
+        c = cfg()
+        self.assertEqual(E.clean_text('<font color="#ff0000">a</font> {\\an8}b', c), "a {\\an8}b", "position tags stay")
+        self.assertEqual(E.clean_text('{\\c&H00FF00&}a{\\an8\\1c&HFFFFFF&}b', c), "a{\\an8}b")
+        self.assertEqual(E.clean_text("<i>x</i>", cfg(keepItalics=False)), "x")
+        self.assertEqual(E.clean_text('<font color="red">a</font>', cfg(stripColors=False)), '<font color="red">a</font>')
+
+class Colors(unittest.TestCase):
+    def test_nits(self):
+        self.assertAlmostEqual(E.to_nits(16, "sdr"), 0.0); self.assertAlmostEqual(E.to_nits(235, "sdr"), 100.0)
+        self.assertAlmostEqual(E.to_nits(235, "pq"), 10000.0, delta=1)
+        self.assertTrue(80 < E.to_nits(128, "pq") < 120)
+        self.assertTrue(E.to_nits(100, "hlg") < E.to_nits(200, "hlg"))
+    def test_level_and_color_defaults(self):
+        c = cfg()
+        self.assertEqual(E.level(0.01, c), 0x48); self.assertEqual(E.level(100, c), 255)
+        self.assertEqual(E.color_for(0x48, c), "#484848"); self.assertEqual(E.color_for(255, c), "#FFFFFF")
+        mid = E.level(1.0, c)
+        self.assertTrue(0x48 < mid < 255)
+        self.assertEqual(E.color_for(mid, c), "#" + f"{mid:02X}" * 3, "gray stays gray, per channel = level")
+    def test_curves(self):
+        lin, log_ = E.level(1.0, cfg(curve="linear")), E.level(1.0, cfg())
+        self.assertLess(lin, log_)
+        self.assertLess(E.level(1.0, cfg(curve="gamma", gamma=2.0)), E.level(1.0, cfg(curve="gamma", gamma=0.5)))
+    def test_tinted(self):
+        c = cfg(darkColor="#30405A", brightColor="#FFF4E0")
+        self.assertEqual(E.color_for(E.level(0.01, c), c), "#30405A")
+        self.assertEqual(E.color_for(255, c), "#FFF4E0")
+    def test_render_srt_stable(self):
+        # the exact output format: if a byte of it changes, every dimmed file is rewritten on the next run
+        rows = [[1.0, 2.5, "Merhaba", 255, 50.0], [3.0, 4.0, "<i>İki</i>\nsatır", 0x60, 0.1]]
+        out = E.render_srt(rows, cfg())
+        self.assertEqual(out, "1\n00:00:01,000 --> 00:00:02,500\n<b>Merhaba</b>\n\n2\n00:00:03,000 --> 00:00:04,000\n"
+                              '<font color="#606060"><b><i>İki</i>\nsatır</b></font>\n')
+    def test_flicker_limit(self):
+        cues = [(0.0, 1.0, "a"), (1.2, 2.0, "b"), (5.0, 6.0, "c")]
+        ys = [235.0] * 4 + [16.0] * 30          # bright, then black (sdr, step .25)
+        rows = E.cue_levels(cues, 0.0, 0.25, ys, "sdr", cfg())
+        self.assertEqual(rows[0][3], 255)
+        self.assertEqual(rows[1][3], 255 - 40, "close lines change by at most 40")
+        self.assertEqual(rows[2][3], 0x48, "after a gap the full change is allowed")
+    def test_vtt_and_ass(self):
+        rows = [[1.0, 2.0, "<i>a</i> & <b>b</b>", 0x48, 0.01], [3.0, 4.0, "c", 255, 50]]
+        v = E.render_vtt(rows, cfg())
+        self.assertTrue(v.startswith("WEBVTT"))
+        self.assertIn("::cue(.c484848) { color: #484848; }", v)
+        self.assertIn("<c.c484848><b><i>a</i> &amp; <b>b</b></b></c>", v)
+        self.assertIn("00:00:01.000 --> 00:00:02.000", v)
+        a = E.render_ass(rows, cfg(assFont="Verdana", assSize=70))
+        self.assertIn("Style: Default,Verdana,70,", a)
+        self.assertIn("{\\c&H484848&}{\\i1}a{\\i0} & {\\b1}b{\\b0}", a)
+
+class Config(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+    def tearDown(self):
+        shutil.rmtree(self.d)
+    def test_defaults_and_keys(self):
+        c = C.Config(os.path.join(self.d, "config.json"))
+        self.assertEqual(len(c["apiKey"]), 32)
+        self.assertEqual(oct(os.stat(c.path).st_mode & 0o777), "0o600")
+        self.assertNotIn("passwordHash", c.public()); self.assertNotIn("sessionSecret", c.public())
+        c2 = C.Config(c.path)
+        self.assertEqual(c2["apiKey"], c["apiKey"], "stable across restarts")
+    def test_every_setting_documented(self):
+        for sec in C.SECTIONS:
+            for f in sec["fields"]:
+                self.assertTrue(f.get("details"), f["key"])
+                self.assertTrue(0 < len(f["help"]) <= 60, (f["key"], f["help"]))
+        for kind, c in C.CONNECTIONS.items():
+            for f in (c["fields"] if isinstance(c, dict) and "fields" in c else c):
+                self.assertTrue(f.get("help"), f"{kind}.{f['key']}")
+
+    def test_retired_settings_dropped(self):
+        p = os.path.join(self.d, "old.json")
+        with open(p, "w") as f:
+            json.dump({"videoExtensions": [".mkv"], "outputMode": "external"}, f)
+        c = C.Config(p)
+        self.assertNotIn("videoExtensions", c.data); self.assertEqual(c["outputMode"], "external")
+        with open(p) as f:
+            self.assertNotIn("videoExtensions", json.load(f))
+
+    def test_validation(self):
+        c = C.Config(os.path.join(self.d, "config.json"))
+        with self.assertRaises(ValueError):
+            c.update({"authMethod": "forms"}, W.hash_password)        # no user/password
+        with self.assertRaises(ValueError):
+            c.update({"darkNits": 10, "brightNits": 5}, W.hash_password)
+        c.update({"outputFormat": "vtt"}, W.hash_password)             # external files; embedded tracks fall back to SRT
+        c.update({"outputFormat": "srt"}, W.hash_password)
+        with self.assertRaises(ValueError):
+            c.update({"darkColor": "gray"}, W.hash_password)
+        with self.assertRaises(ValueError):
+            c.update({"curve": "cubic"}, W.hash_password)
+        ch = c.update({"workers": "99", "port": 0, "darkColor": "#aabbcc", "preferredLanguages": "tr, es"}, W.hash_password)
+        self.assertEqual((c["workers"], c["port"], c["darkColor"], c["preferredLanguages"]), (8, 1, "#AABBCC", ["tr", "es"]))
+        self.assertEqual(set(ch), {"workers", "port", "darkColor", "preferredLanguages"})
+        c.update({"username": "me", "password": "pw", "authMethod": "forms"}, W.hash_password)
+        self.assertTrue(W.check_password("pw", c["passwordHash"])); self.assertFalse(W.check_password("x", c["passwordHash"]))
+        c.update({"password": "********"}, W.hash_password)          # masked value from the UI keeps the password
+        self.assertTrue(W.check_password("pw", c["passwordHash"]))
+    def test_style_fingerprint(self):
+        c = C.Config(os.path.join(self.d, "config.json"))
+        fp = c.style_fingerprint()
+        c.update({"port": 8000}, W.hash_password); self.assertEqual(c.style_fingerprint(), fp)
+        c.update({"darkNits": 0.2}, W.hash_password); self.assertNotEqual(c.style_fingerprint(), fp)
+    def test_connections(self):
+        c = C.Config(os.path.join(self.d, "config.json"))
+        c.update({"connections": {"sonarr": {"enabled": True, "url": "http://s:8989", "apiKey": "k",
+                                             "pathMappings": [{"remote": "/tv", "local": "/data/tv"}, {"remote": "", "local": "x"}]},
+                                  "bogus": {"x": 1}}}, W.hash_password)
+        self.assertEqual(c.conn("sonarr")["pathMappings"], [{"remote": "/tv", "local": "/data/tv"}])
+
+class Database(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(); self.db = DBM.DB(os.path.join(self.d, "x.db"))
+    def tearDown(self):
+        self.db.c.close(); shutil.rmtree(self.d)
+    def test_queue_order_dedupe_postpone(self):
+        self.assertTrue(self.db.enqueue("/a", None, "mass", 9))
+        self.assertFalse(self.db.enqueue("/a", None, "mass", 9))
+        self.db.enqueue("/b", ["tr"], "bazarr", 1, True)
+        self.assertEqual(self.db.next_job()["path"], "/b")
+        self.assertEqual(self.db.next_job(min_prio=5)["path"], "/a")
+        self.assertIsNone(self.db.next_job(max_prio=4, skip=[self.db.next_job()["id"]]))
+        j = self.db.next_job(); self.db.postpone(j["id"], 600)
+        self.assertEqual(self.db.next_job()["path"], "/a", "postponed job waits")
+        self.assertEqual(self.db.enqueue_many(["/a", "/c", "/d"], "mass", 9, False, ["all"]), 2)
+        self.db.queue_clear(bulk_only=True)
+        self.assertEqual([x["path"] for x in self.db.queue_list()], ["/b"])
+    def test_tracks_history(self):
+        self.db.put_track("/v", "tr", status="done", colored_hash="h", stats={"lines": 3})
+        self.db.put_track("/v", "tr", err=None)
+        self.assertEqual(self.db.tracks("/v")["tr"]["colored_hash"], "h")
+        self.db.add_history("/x/v", "tr", "processed", "manual", {"lines": 3})
+        total, rows = self.db.history(path_prefix="/x")
+        self.assertEqual((total, rows[0]["detail"]["lines"]), (1, 3))
+
+class ReviewFixes(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+    def tearDown(self):
+        shutil.rmtree(self.d)
+    def test_queue_merge_and_rerun(self):
+        db = DBM.DB(os.path.join(self.d, "q.db"))
+        try:
+            db.enqueue("/v", ["tr"], "bazarr", 1, False)
+            j = db.next_job()
+            self.assertFalse(db.enqueue("/v", ["es"], "bazarr", 1, True), "merged into the running entry")
+            self.assertTrue(db.finish(j["id"]), "runs once more")
+            j2 = db.next_job()
+            self.assertEqual((j2["langs"], j2["force"]), (["es", "tr"], True))
+            self.assertFalse(db.finish(j2["id"])); self.assertIsNone(db.next_job())
+            db.enqueue("/a", None, "x", 1); db.enqueue("/b", None, "x", 1)
+            self.assertEqual(db.next_job(skip_paths=["/a"])["path"], "/b", "a busy path never blocks the others")
+            db.enqueue("/b", ["tr"], "x", 1)
+            self.assertEqual(db.next_job(skip_paths=["/a"])["langs"], ["auto", "tr"], "automatic plus the explicit one")
+            self.assertTrue(E.wanted("tr", cfg(languageMode="preferred", preferredLanguages=["en"]), ["auto", "tr"]))
+            self.assertTrue(E.wanted("en", cfg(languageMode="preferred", preferredLanguages=["en"]), ["auto", "tr"]))
+            self.assertFalse(E.wanted("es", cfg(languageMode="preferred", preferredLanguages=["en"]), ["auto", "tr"]))
+        finally:
+            db.c.close()
+    def test_publish_new_never_clobbers(self):
+        a, t = os.path.join(self.d, "a"), os.path.join(self.d, "t")
+        wr(a, "new"); wr(t, "bazarr")
+        self.assertFalse(E.publish_new(a, t)); self.assertEqual(rd(t), "bazarr")
+        os.remove(t)
+        self.assertTrue(E.publish_new(a, t)); self.assertEqual(rd(t), "new"); self.assertFalse(os.path.exists(a))
+    def test_tmp_beside_is_exclusive(self):
+        v = os.path.join(self.d, "Movie.mkv"); wr(v, "video")
+        t1, t2 = E.tmp_beside(v, ".dimmarr.tmp"), E.tmp_beside(v, ".dimmarr.tmp")
+        self.assertNotEqual(t1, t2)
+        self.assertTrue(os.path.basename(t1).startswith(".Movie.mkv.") and t1.endswith(".dimmarr.tmp"))
+    def test_commit_refuses_a_replaced_video(self):
+        v, out = os.path.join(self.d, "M.mkv"), os.path.join(self.d, "out")
+        wr(v, "original"); s0 = E.sig(v)
+        wr(out, "dimmed")
+        E.commit(out, v, s0)
+        self.assertEqual(rd(v), "dimmed")
+        self.assertEqual(sorted(os.listdir(self.d)), ["M.mkv"])
+        # Radarr replaced the file after we read it
+        s1 = E.sig(v)
+        os.remove(v); wr(v, "radarr upgrade, longer"); wr(out, "dimmed2")
+        with self.assertRaises(RuntimeError):
+            E.commit(out, v, s1)
+        self.assertEqual(rd(v), "radarr upgrade, longer")
+        self.assertFalse(os.path.exists(os.path.join(self.d, ".M.mkv.dimmarr.old")))
+    def test_settings_validation(self):
+        c = C.Config(os.path.join(self.d, "c.json"))
+        for bad in ({"externalSuffix": ""}, {"externalSuffix": "full"}, {"externalSuffix": "my.dimmed"}, {"externalSuffix": "en"},
+                    {"externalSuffix": "forced"}, {"trackTitle": "English"}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                c.update(bad, W.hash_password)
+        c.update({"externalSuffix": "dim2", "trackTitle": "{language} Dimmed"}, W.hash_password)
+    def test_luma_cache_bound_to_file(self):
+        v = {"codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p"}
+        c = cfg()
+        f = E._luma_file("/x.mkv", v, c, self.d)
+        import array
+        E._luma_write(f, {"t0": 0, "step": .25, "kind": "sdr", "path": "/x.mkv", "sigs": ["A"]}, array.array("H", [100, 200]).tobytes())
+        self.assertEqual(E.load_or_measure("/x.mkv", v, c, self.d, "A")[2], [1.0, 2.0])
+        self.assertIsNone(E.load_or_measure("/x.mkv", v, c, self.d, "B", measure_ok=False), "replaced video: not reused")
+        E.luma_add_sig("/x.mkv", v, c, self.d, "B")
+        self.assertEqual(E.load_or_measure("/x.mkv", v, c, self.d, "B")[2], [1.0, 2.0], "our own remux keeps it")
+
+class Measuring(unittest.TestCase):
+    """measure(): which parts of a video are decoded at once, and how the samples become one timeline"""
+    def setUp(self):
+        self.calls, self.skips = [], []
+        self.orig = E._measure_parts
+        self.have = E._have_nvidia
+        E._have_nvidia = lambda: False
+    def tearDown(self):
+        E._measure_parts, E._have_nvidia = self.orig, self.have
+    def fake(self, answer):
+        def f(mode, path, cfg, tmpdir, parts, skip="noref"):
+            self.calls.append((mode, list(parts)))
+            self.skips.append(skip)
+            return answer(mode, parts)
+        E._measure_parts = f
+    def test_long_video_is_measured_in_parts(self):
+        self.fake(lambda mode, parts: ([(s + i * 0.25, 10.0) for s, n in parts for i in range(int(n * 4))], None))
+        t0, step, ys = E.measure("/x.mkv", cfg(decoders=3, gpu="nvidia"), "/tmp", duration=1800.0)
+        self.assertEqual(self.calls, [("nvidia", [(0.0, 600.0), (600.0, 600.0), (1200.0, 600.0)])])
+        self.calls.clear()
+        self.fake(lambda mode, parts: ([(i * 0.25, 10.0) for i in range(7200)], None))
+        E.measure("/x.mkv", cfg(decoders=3, gpu="cpu"), "/tmp", duration=1800.0)
+        self.assertEqual(self.calls, [("cpu", [(None, None)])], "the processor measures one piece at a time")
+        self.assertEqual(self.skips[-1], "nokey", "and only key frames, unless thorough measuring is chosen")
+        E.measure("/x.mkv", cfg(decoders=3, gpu="cpu", measureMode="full"), "/tmp", duration=1800.0)
+        self.assertEqual(self.skips[-1], "noref")
+        v = {"codec_name": "hevc", "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
+        self.assertNotEqual(E.luma_key("/x.mkv", v, cfg(gpu="cpu")), E.luma_key("/x.mkv", v, cfg(gpu="cpu", measureMode="full")),
+                            "a quick measurement is not taken for a thorough one")
+        self.assertEqual((t0, step, len(ys)), (0.0, 0.25, 7200))
+    def test_short_or_unindexed_video_in_one_go(self):
+        self.fake(lambda mode, parts: ([(i * 0.25, 1.0) for i in range(20000)], None))
+        E.measure("/x.mkv", cfg(decoders=4, gpu="nvidia"), "/tmp", duration=500.0)
+        E.measure("/x.avi", cfg(decoders=4, gpu="nvidia"), "/tmp", duration=5000.0)
+        E.measure("/x.mkv", cfg(decoders=1, gpu="nvidia"), "/tmp", duration=5000.0)
+        self.assertEqual([c[1] for c in self.calls], [[(None, None)]] * 3)
+    def test_parts_that_miss_some_of_the_video_are_not_trusted(self):
+        self.fake(lambda mode, parts: ([(0.0, 5.0), (0.25, 6.0)], None))        # far too few samples for 30 minutes
+        t0, step, ys = E.measure("/x.mkv", cfg(decoders=2, gpu="nvidia"), "/tmp", duration=1800.0)
+        self.assertEqual([len(c[1]) for c in self.calls], [2, 1], "measured again in one piece")
+        self.assertEqual(self.skips, ["noref", None], "and with every frame")
+        self.assertEqual(ys, [5.0, 6.0])
+    def test_holes_and_fallback_to_cpu(self):
+        E.GPU_STATE.update(fallbacks=0, last_fallback=None, mode=None)
+        self.fake(lambda mode, parts: (None, "no device") if mode == "nvidia" else ([(0.5, 7.0), (1.25, 9.0)], None))
+        t0, step, ys = E.measure("/x.mkv", cfg(gpu="nvidia"), "/tmp")
+        self.assertEqual([c[0] for c in self.calls], ["nvidia", "cpu"])
+        self.assertEqual((E.GPU_STATE["fallbacks"], E.GPU_STATE["mode"]), (1, "cpu"))
+        self.assertEqual(ys, [7.0, 7.0, 7.0, 7.0, 7.0, 9.0], "a late start and a gap take the nearest value before")
+        E.GPU_STATE.update(fallbacks=0, last_fallback=None)
+        self.calls.clear()
+        self.fake(lambda mode, parts: (None, "broken file"))
+        with self.assertRaises(RuntimeError):
+            E.measure("/x.mkv", cfg(gpu="cpu"), "/tmp")
+        self.assertEqual(len(self.calls), 2, "tried once more with every frame before giving up")
+
+class Logs(unittest.TestCase):
+    def test_level_filter_includes_more_severe(self):
+        ring = LG.Ring(100)
+        lg = logging.getLogger("dimmarr.unittest")
+        lg.addHandler(ring); lg.setLevel(logging.DEBUG)
+        try:
+            lg.debug("d"); lg.info("i"); lg.warning("w"); lg.error("e")
+        finally:
+            lg.removeHandler(ring)
+        self.assertEqual([r["message"] for r in ring.query("warning")], ["e", "w"])
+        self.assertEqual([r["message"] for r in ring.query("error")], ["e"])
+        self.assertEqual(len(ring.query("debug")), 4)
+        self.assertEqual(ring.query("debug", search="W")[0]["message"], "w")
+        self.assertEqual(ring.components(), ["Unittest"])
+
+class Connections(unittest.TestCase):
+    def test_map_path(self):
+        m = [{"remote": "/tv", "local": "/data/tv"}, {"remote": "/tv/kids", "local": "/kids"}]
+        self.assertEqual(I.map_path("/tv/A/b.mkv", m), "/data/tv/A/b.mkv")
+        self.assertEqual(I.map_path("/tv/kids/x.mkv", m), "/kids/x.mkv", "longest prefix")
+        self.assertEqual(I.map_path("/tvshows/x.mkv", m), "/tvshows/x.mkv", "prefix must end at a /")
+        self.assertEqual(I.map_path("/data/tv/A.mkv", m, to_local=False), "/tv/A.mkv")
+    def test_webhook_payloads(self):
+        s = I.Arr("sonarr", {"url": "x", "apiKey": "k", "pathMappings": [{"remote": "/tv", "local": "/data/tv"}]})
+        p = {"eventType": "Download", "series": {"path": "/tv/Show"},
+             "episodeFile": {"relativePath": "Season 1/Show - S01E01.mkv", "path": "/tv/Show/Season 1/Show - S01E01.mkv"}}
+        self.assertEqual(s.files_from_webhook(p), ["/data/tv/Show/Season 1/Show - S01E01.mkv"])
+        p2 = {"eventType": "Download", "series": {"path": "/tv/Show"}, "episodeFiles": [{"relativePath": "S1/a.mkv"}, {"relativePath": "S1/b.mkv"}]}
+        self.assertEqual(s.files_from_webhook(p2), ["/data/tv/Show/S1/a.mkv", "/data/tv/Show/S1/b.mkv"])
+        r = I.Arr("radarr", {"url": "x", "apiKey": "k", "pathMappings": []})
+        self.assertEqual(r.files_from_webhook({"movie": {"folderPath": "/m/F"}, "movieFile": {"relativePath": "F.mkv"}}), ["/m/F/F.mkv"])
+    def test_plex_calls_with_path_parameter(self):
+        # refresh sends a "path" query parameter: it must not collide with the method's own arguments
+        p = I.Plex({"url": "http://x", "token": "t", "pathMappings": [{"remote": "/tv", "local": "/data/tv"}]})
+        seen = []
+        orig = I.http
+        I.http = lambda method, url, headers=None, params=None, **kw: seen.append((method, url, params)) or b"<MediaContainer/>"
+        try:
+            p._sections = (time.time(), [{"key": "3", "type": "show", "path": "/tv"}])
+            p.refresh("/data/tv/Show/Season 1/e.mkv")
+            self.assertEqual(seen[-1][1], "http://x/library/sections/3/refresh")
+            self.assertEqual(seen[-1][2], {"path": "/tv/Show/Season 1"})
+            b = I.Bazarr({"url": "http://b", "apiKey": "k", "pathMappings": []})
+            I.http = lambda method, url, headers=None, params=None, **kw: seen.append((url, params)) or {"data": [{"path": "/v.mkv"}]}
+            self.assertEqual(b.video_for({"kind": "episodes", "id": 5}), "/v.mkv")
+        finally:
+            I.http = orig
+
+    def test_plex_select_logic(self):
+        p = I.Plex({"url": "http://x", "token": "t", "pathMappings": []})
+        subs = [{"id": "1", "languageCode": "tur", "title": "", "selected": "1"},
+                {"id": "2", "languageCode": "tur", "title": "Colored"}, {"id": "3", "languageCode": "eng", "title": "Colored"}]
+        calls = []
+        p.item = lambda local: ("10", "20", subs)
+        p.req = lambda m, path, **kw: calls.append((m, path, kw))
+        R = {"tr": {"title": "Colored"}, "en": {"title": "Colored"}}
+        self.assertEqual(p.select_dimmed("/v", R, "auto", "tr", ["en"], attempts=1, wait=0), "tr")
+        self.assertEqual(calls[-1], ("PUT", "/library/parts/20", {"subtitleStreamID": "2", "allParts": 1}))
+        calls.clear()
+        self.assertEqual(p.select_dimmed("/v", R, "auto", "", ["en", "tr"], attempts=1, wait=0), "en")
+        self.assertIsNone(p.select_dimmed("/v", {"tr": R["tr"]}, "auto", "fr", ["tr"], attempts=1, wait=0),
+                          "another language was chosen on purpose: leave it")
+        self.assertIsNone(p.select_dimmed("/v", {"tr": R["tr"]}, "same_language", "", ["tr"], attempts=1, wait=0))
+
+    def test_stream_matching_and_delete_events(self):
+        from dimmarr.integrations import Plex, Arr
+        ext = {"file": "/movies/X/X.tr.dimmed.srt", "languageCode": "tur"}
+        emb = {"index": "3", "title": "Colored", "languageCode": "tur"}
+        self.assertTrue(Plex.stream_matches(ext, {"file": "X.tr.dimmed.srt"}))
+        self.assertFalse(Plex.stream_matches(ext, {"file": "X.tr.srt"}))
+        self.assertFalse(Plex.stream_matches(ext, {"title": "Colored"}))
+        self.assertTrue(Plex.stream_matches(emb, {"index": 3}))
+        self.assertTrue(Plex.stream_matches(emb, {"title": "Colored"}))
+        self.assertTrue(Plex.stream_matches(emb, {"any": True}))
+        self.assertFalse(Plex.stream_matches(dict(emb, forced="1"), {"any": True}))
+        p = Plex({"url": "http://x", "token": "t", "pathMappings": []})
+        no_file = [{"id": "5", "key": "/library/streams/5", "languageCode": "tur"},
+                   {"id": "9", "key": "/library/streams/9", "languageCode": "tur"},
+                   {"id": "3", "index": "2", "languageCode": "tur", "selected": "1"}]
+        calls = []
+        p.item = lambda local: ("1", "20", no_file)
+        p.req = lambda m, path, **kw: calls.append(kw)
+        self.assertEqual(p.select_dimmed("/v", {"tr": {"file": "v.tr.dimmed.srt", "new": True}}, "auto", "tr", ["tr"], attempts=1, wait=0), "tr")
+        self.assertEqual(calls, [{"subtitleStreamID": "9", "allParts": 1}], "no file attribute: the newest external one")
+        self.assertIsNone(p.select_dimmed("/v", {"tr": {"file": "v.tr.srt"}}, "auto", "tr", ["tr"], attempts=1, wait=0),
+                          "an overwritten file is not guessed")
+        r = Arr("radarr", {"url": "http://x", "apiKey": "k", "pathMappings": [{"remote": "/movies", "local": "/m"}]})
+        self.assertEqual(r.deleted_from_webhook({"eventType": "MovieDelete", "movie": {"folderPath": "/movies/X (2000)"}}),
+                         ([], ["/m/X (2000)"]))
+        self.assertEqual(r.deleted_from_webhook({"eventType": "MovieFileDelete", "deleteReason": "upgrade",
+                                                 "movieFile": {"path": "/movies/X/x.mkv"}}), ([], []))
+        self.assertEqual(r.deleted_from_webhook({"eventType": "MovieFileDelete", "deleteReason": "manual",
+                                                 "movie": {"folderPath": "/movies/X"}, "movieFile": {"relativePath": "x.mkv"}}),
+                         (["/m/X/x.mkv"], []))
+        from dimmarr.integrations import Bazarr
+        bz = Bazarr({"url": "http://x", "apiKey": "k", "pathMappings": [{"remote": "/subs", "local": "/mnt/subs"}]})
+        for g, want in [({"subfolder": "current", "subfolder_custom": ""}, ("current", [])),
+                        ({"subfolder": "relative", "subfolder_custom": "Subs/"}, ("relative", ["Subs"])),
+                        ({"subfolder": "absolute", "subfolder_custom": "/subs/all/"}, ("absolute", ["/mnt/subs/all"]))]:
+            bz.get = lambda endpoint, g=g: {"general": g}
+            self.assertEqual(bz.subtitle_folders(), want)
+        s_ = Arr("sonarr", {"url": "http://x", "apiKey": "k", "pathMappings": []})
+        self.assertEqual(s_.deleted_from_webhook({"eventType": "SeriesDelete", "series": {"path": "/tv/S"}}), ([], ["/tv/S"]))
+
+class Web(unittest.TestCase):
+    def test_local_addresses(self):
+        for ip in ["127.0.0.1", "192.168.1.5", "10.0.0.2", "172.16.4.4", "::1", "::ffff:192.168.1.5", "fe80::1"]:
+            self.assertTrue(W.is_local(ip), ip)
+        for ip in ["8.8.8.8", "2001:4860::8888", "garbage"]:
+            self.assertFalse(W.is_local(ip), ip)
+
+if __name__ == "__main__":
+    unittest.main()

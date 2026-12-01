@@ -1,0 +1,42 @@
+name: Something isn't working
+description: A subtitle wasn't dimmed, looks wrong, or Dimmarr shows an error
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. The more of this you can fill in, the faster it can be fixed.
+        Please remove API keys and tokens from anything you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: About the file
+      description: |
+        The line from the item page helps a lot (for example "2160p HEVC DV P8"), plus where the original subtitle
+        is (a file next to the video, or a track inside it) and which output you use (embedded, external, overwrite).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        System → Logs, with Settings → General → Log Level on Debug while you reproduce the problem.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Dimmarr version
+      description: System → Status
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup
+      description: Docker or not, GPU (NVIDIA / Intel / none), and which of Sonarr, Radarr, Bazarr and Plex are connected

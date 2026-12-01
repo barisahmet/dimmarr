@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dimmarr</title>
+<link rel="icon" href="__URL_BASE__/static/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="__URL_BASE__/static/app.css?v=__ASSET__">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem("dimmarr.theme") || "auto";
+      if (t === "auto") t = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", t);
+    } catch (e) { document.documentElement.setAttribute("data-theme", "dark"); }
+  })();
+</script>
+<script>window.Dimmarr = __BOOTSTRAP__;</script>
+</head>
+<body>
+<div id="app">
+  <header class="header">
+    <button class="icon-btn menu-toggle" id="menuToggle" aria-label="Menu"></button>
+    <a class="logo" href="__URL_BASE__/" data-link>
+      <img src="__URL_BASE__/static/logo.svg" alt=""><span>Dimmarr</span>
+    </a>
+    <div class="search"><span class="search-icon"></span><input id="search" type="search" placeholder="Search" autocomplete="off"></div>
+    <div class="header-right">
+      <button class="icon-btn" id="themeToggle" title="Theme"></button>
+      <a class="icon-btn" id="logoutBtn" href="__URL_BASE__/logout" title="Log out" hidden></a>
+    </div>
+  </header>
+  <nav class="sidebar" id="sidebar"></nav>
+  <main class="main" id="main"></main>
+</div>
+<div id="modalRoot"></div>
+<div id="toasts"></div>
+<script src="__URL_BASE__/static/app.js?v=__ASSET__"></script>
+</body>
+</html>

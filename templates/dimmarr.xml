@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>dimmarr</Name>
+  <Repository>ghcr.io/barisahmet/dimmarr:latest</Repository>
+  <Registry>https://github.com/barisahmet/dimmarr/pkgs/container/dimmarr</Registry>
+  <Network>bridge</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Icon>https://raw.githubusercontent.com/barisahmet/dimmarr/main/docs/icon.png</Icon>
+  <WebUI>http://[IP]:[PORT:7979]</WebUI>
+  <Overview>Subtitles that dim with the scene. Dimmarr measures how bright the picture is behind every subtitle line and colors the line to match: soft gray in dark scenes, white in bright ones. It works like Sonarr and Radarr: connect it to Sonarr, Radarr, Bazarr and Plex (all optional) and every new download is dimmed by itself. By default it writes a small subtitle file next to the video and never touches the video. Give it your media folders at the same container paths Sonarr and Radarr use.</Overview>
+  <Support>https://github.com/barisahmet/dimmarr/issues</Support>
+  <Project>https://github.com/barisahmet/dimmarr</Project>
+  <TemplateURL>https://raw.githubusercontent.com/barisahmet/dimmarr/main/templates/dimmarr.xml</TemplateURL>
+  <ReadMe>https://github.com/barisahmet/dimmarr#readme</ReadMe>
+  <Category>MediaApp:Video Tools:Utilities</Category>
+  <ExtraSearchTerms>subtitles subtitle dim dimming hdr oled bazarr sonarr radarr plex arr</ExtraSearchTerms>
+  <Requires>Nothing. A graphics card makes measuring much faster: for NVIDIA, install the Nvidia-Driver plugin and add --runtime=nvidia to Extra Parameters; for Intel or AMD, add the device /dev/dri and choose VAAPI under Settings, Processing.</Requires>
+  <License>GPL-3.0</License>
+  <Screenshot>https://raw.githubusercontent.com/barisahmet/dimmarr/main/docs/before-after.jpg</Screenshot>
+  <Config Name="Web UI" Target="7979" Default="7979" Mode="tcp" Description="Port of the web page." Type="Port" Display="always" Required="true" Mask="false"/>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/dimmarr" Mode="rw" Description="Settings, database, brightness measurements and backups of overwritten subtitles." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Series" Target="/tv" Default="" Mode="rw" Description="Your series folder. Use the same container path as in Sonarr and Bazarr (change /tv if they use another one)." Type="Path" Display="always" Required="false" Mask="false"/>
+  <Config Name="Movies" Target="/movies" Default="" Mode="rw" Description="Your movies folder. Use the same container path as in Radarr and Bazarr (change /movies if they use another one)." Type="Path" Display="always" Required="false" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Description="User Dimmarr runs as." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PGID" Target="PGID" Default="100" Description="Group Dimmarr runs as." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="UMASK" Target="UMASK" Default="022" Description="Permissions of the files Dimmarr creates." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

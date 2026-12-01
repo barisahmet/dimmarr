@@ -1,0 +1,1033 @@
+"""The service: queue workers, scheduled tasks, connections, health. The web server talks to an App."""
+import fcntl, json, logging, os, platform, re, shutil, subprocess, sys, threading, time, traceback, urllib.request
+
+from . import __version__, engine, languages as L, logs
+from .config import Config
+from .db import DB
+from .integrations import Arr, Bazarr, Plex, friendly
+
+log = logging.getLogger("dimmarr.app")
+qlog = logging.getLogger("dimmarr.queue")
+slog = logging.getLogger("dimmarr.scan")
+blog = logging.getLogger("dimmarr.bazarr")
+plog = logging.getLogger("dimmarr.plex")
+
+PRIO_NEW = 1        # downloads (Bazarr / Sonarr / Radarr / manual "process now")
+PRIO_UNDO = 2       # "Undo Dimming" (after any processing of the same file that was asked for first)
+PRIO_SCAN = 5       # found by the library scan
+PRIO_MASS_UNDO = 8  # Mass Apply → Undo (its own entries: never merged with processing requests)
+PRIO_MASS = 9       # Mass Apply
+BACKUP_GRACE_DAYS = 14   # backups of a video that vanished without a Sonarr/Radarr delete event
+DEFER_SECONDS = 600
+
+class App:
+    def __init__(self, config_dir):
+        self.config_dir = config_dir
+        os.makedirs(config_dir, exist_ok=True)
+        self.cfg = Config(os.path.join(config_dir, "config.json"))
+        logs.setup(config_dir, self.cfg["logLevel"], self.cfg["logRetention"])
+        self.db = DB(os.path.join(config_dir, "dimmarr.db"))
+        self.started = time.time()
+        if not self.db.kv_get("installed"):
+            self.db.kv_set("installed", time.time())
+        self.lock = threading.RLock()
+        self.path_locks = {}
+        self.running = {}            # worker name -> {path, source, started, stage}
+        self.wake = threading.Event()
+        self.stop = threading.Event()
+        self.tasks = {}
+        self.conn_state = {}          # kind -> {"ok": bool, "message": str, "ts": float}
+        self._playing = (0, set())
+        self._items = {}              # kind -> (ts, items)
+        self._conns = {}              # kind -> (settings, client): Plex keeps its library sections between calls
+        self.update_info = None
+        self.cfg.listeners.append(self._on_settings)
+        self._lock_fd = None
+
+    # ------------------------------------------------------------ lifecycle
+    def acquire_lock(self):
+        self._lock_fd = os.open(os.path.join(self.config_dir, "dimmarr.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Dimmarr is already running with this config folder", file=sys.stderr)
+            sys.exit(3)
+
+    def start(self):
+        log.info("Dimmarr %s starting (Python %s, config %s)", __version__, platform.python_version(), self.config_dir)
+        log.info("ffmpeg: %s", self.ffmpeg_version())
+        n = self.cleanup_leftovers()
+        if n:
+            log.info("Removed %d leftover temporary files from an earlier stop", n)
+        threading.Thread(target=self._worker, args=("fast", False), daemon=True, name="worker-fast").start()
+        for i in range(max(1, int(self.cfg["workers"]))):
+            threading.Thread(target=self._worker, args=(f"bulk{i + 1}", True), daemon=True, name=f"worker-bulk{i + 1}").start()
+        self._task("Library Scan", lambda: self.cfg["scanInterval"] * 60, self.scan, first_delay=20)
+        self._task("Bazarr Check", lambda: self.cfg.conn("bazarr")["pollSeconds"], self.poll_bazarr, first_delay=10,
+                   enabled=lambda: self.cfg.conn("bazarr")["enabled"])
+        self._task("Housekeeping", lambda: 86400, self.housekeeping, first_delay=60)
+        self._task("Check for Updates", lambda: 86400, self.check_update, first_delay=120,
+                   enabled=lambda: self.cfg["updateCheck"])
+        self._task("Test Connections", lambda: 900, self.test_all_connections, first_delay=3)
+
+    def _on_settings(self, changed):
+        if "logLevel" in changed:
+            logs.set_level(self.cfg["logLevel"])
+        if changed:
+            log.info("Settings saved: %s", ", ".join(c for c in changed if c != "password") or "password")
+        if "rootFolders" in changed:
+            self._items.clear()
+        if any(c.startswith("connections.") for c in changed):
+            self._items.clear()
+            threading.Thread(target=self.test_all_connections, daemon=True).start()
+        self.wake.set()
+
+    # ------------------------------------------------------------ tasks
+    def _task(self, name, interval, fn, first_delay=0, enabled=lambda: True):
+        t = {"name": name, "interval": interval, "fn": fn, "enabled": enabled, "last": None, "duration": None,
+             "next": time.time() + first_delay, "running": False, "trigger": threading.Event()}
+        self.tasks[name] = t
+        def loop():
+            while not self.stop.is_set():
+                iv = interval()
+                if t["trigger"].is_set() or (iv and enabled() and time.time() >= t["next"]):
+                    t["trigger"].clear()
+                    t["running"] = True
+                    t0 = time.time()
+                    try:
+                        fn()
+                    except Exception as e:
+                        logging.getLogger("dimmarr.tasks").error("%s failed: %s", name, e, exc_info=True)
+                    t["running"], t["last"], t["duration"] = False, time.time(), time.time() - t0
+                    t["next"] = time.time() + (interval() or 10 ** 9)
+                t["trigger"].wait(5)
+        threading.Thread(target=loop, daemon=True, name=f"task-{name}").start()
+
+    def run_task(self, name):
+        if name not in self.tasks:
+            raise KeyError(name)
+        logging.getLogger("dimmarr.tasks").info("Task started manually: %s", name)
+        self.tasks[name]["trigger"].set()
+
+    def task_list(self):
+        out = []
+        for t in self.tasks.values():
+            iv = t["interval"]()
+            out.append({"name": t["name"], "interval": iv, "enabled": bool(t["enabled"]() and iv),
+                        "last": t["last"], "duration": t["duration"], "next": t["next"] if iv else None,
+                        "running": t["running"]})
+        return out
+
+    # ------------------------------------------------------------ connections
+    def connection(self, kind, conf=None):
+        """client for a connected app; conf = settings that are being tested and not saved yet"""
+        make = (lambda c: Arr(kind, c)) if kind in ("sonarr", "radarr") else {"bazarr": Bazarr, "plex": Plex}[kind]
+        if conf is not None:
+            return make(conf)
+        conf = self.cfg.conn(kind)
+        cached = self._conns.get(kind)
+        if not cached or cached[0] != conf:
+            cached = self._conns[kind] = (conf, make(conf))
+        return cached[1]
+
+    def enabled(self, kind):
+        c = self.cfg.conn(kind)
+        return c["enabled"] and (c.get("apiKey") or c.get("token"))
+
+    def test_connection(self, kind, conf=None):
+        try:
+            msg = self.connection(kind, conf).test()
+            ok = True
+        except Exception as e:
+            msg, ok = friendly(e), False
+        if conf is None:
+            prev = self.conn_state.get(kind, {}).get("ok")
+            self.conn_state[kind] = {"ok": ok, "message": msg, "ts": time.time()}
+            if ok and prev is not True:
+                logging.getLogger("dimmarr.connections").info("%s connected: %s", kind.title(), msg)
+            elif not ok and prev is not False:
+                logging.getLogger("dimmarr.connections").warning("%s: %s", kind.title(), msg)
+        return ok, msg
+
+    def test_all_connections(self):
+        for kind in ("sonarr", "radarr", "bazarr", "plex"):
+            if self.cfg.conn(kind)["enabled"]:
+                ok, _ = self.test_connection(kind)
+                if ok and kind in ("sonarr", "radarr"):
+                    self._import_root_folders(kind)
+                if ok and kind == "bazarr":
+                    self.read_bazarr_folders()
+            else:
+                self.conn_state.pop(kind, None)
+
+    def read_bazarr_folders(self):
+        """Bazarr's subtitle folder setting: used automatically, shown (locked) under Subtitle Folders"""
+        try:
+            mode, folders = self.connection("bazarr").subtitle_folders()
+        except Exception as e:
+            blog.debug("Subtitle folder setting: %s", friendly(e))
+            return
+        old = self.db.kv_get("bazarrSubtitleFolders", {})
+        if old.get("mode") != mode or old.get("folders") != folders:
+            blog.info("Bazarr saves subtitles %s", {"current": "next to the video", "relative": f"in '{folders[0] if folders else ''}' inside the video's folder",
+                                                    "absolute": f"in {folders[0] if folders else ''}"}.get(mode, mode))
+        self.db.kv_set("bazarrSubtitleFolders", {"mode": mode, "folders": folders, "checked": time.time()})
+
+    def subtitle_folders(self):
+        """all folders searched for external subtitles: the user's, Bazarr's setting and folders seen in its history"""
+        out = list(self.cfg["subtitleFolders"])
+        bz = self.db.kv_get("bazarrSubtitleFolders", {}) if self.enabled("bazarr") else {}
+        for f in list(bz.get("folders") or []) + self.db.kv_get("learnedSubtitleDirs", []):
+            if f not in out:
+                out.append(f)
+        return out
+
+    def derived_settings(self):
+        """values Dimmarr takes from connected apps (shown read-only in Settings)"""
+        bz = self.db.kv_get("bazarrSubtitleFolders", {}) if self.enabled("bazarr") else {}
+        return {"subtitleFolders": {"bazarrMode": bz.get("mode"), "bazarr": bz.get("folders") or [],
+                                    "learned": self.db.kv_get("learnedSubtitleDirs", [])}}
+
+    def _import_root_folders(self, kind):
+        try:
+            roots = self.connection(kind).root_folders()
+        except Exception as e:
+            logging.getLogger("dimmarr.connections").warning("%s root folders: %s", kind.title(), friendly(e))
+            return
+        have = {r["path"] for r in self.cfg["rootFolders"]}
+        imported = set(self.db.kv_get(f"importedRoots.{kind}", []))
+        # each root folder is offered once: one the user removed afterwards stays removed
+        visible = {p for p in roots if os.path.isdir(p)}          # one snapshot for offering and recording
+        add = [{"path": p, "type": "series" if kind == "sonarr" else "movies"} for p in roots
+               if p not in have and p not in imported and p in visible]
+        # a root Dimmarr can't see yet is offered (and warned about) until it shows up; once offered, the user's
+        # choice stands and a later unmount/narrower volume doesn't nag
+        self.db.kv_set(f"importedRoots.{kind}", sorted(imported | visible))
+        missing = [p for p in roots if p not in visible and p not in imported]
+        for p in missing:
+            logging.getLogger("dimmarr.connections").warning(
+                "%s root folder %s is not visible to Dimmarr - add a path mapping or a volume", kind.title(), p)
+        if add:
+            self.cfg.update({"rootFolders": self.cfg["rootFolders"] + add}, None)
+            logging.getLogger("dimmarr.connections").info("Added %s root folders: %s", kind.title(),
+                                                          ", ".join(a["path"] for a in add))
+
+    def plex(self):
+        return self.connection("plex") if self.enabled("plex") else None
+
+    def playing(self):
+        if time.time() - self._playing[0] > 30:
+            files = set()
+            p = self.plex()
+            if p:
+                try:
+                    files = p.playing()
+                except Exception as e:
+                    plog.debug("sessions: %s", e)
+            self._playing = (time.time(), files)
+        return self._playing[1]
+
+    # ------------------------------------------------------------ queue
+    def output_for(self, job):
+        """embedded / external for this job: its own choice, else the setting for new files or for Mass Apply"""
+        return job.get("output") or (self.cfg["massOutputMode"] if job["prio"] >= PRIO_MASS_UNDO else self.cfg["outputMode"])
+
+    def enqueue(self, path, source, prio=PRIO_NEW, langs=None, force=False, output=None):
+        if not self.in_library(path):
+            qlog.warning("Ignored (%s): %s is not inside a library folder (Settings → Media Management, "
+                         "or a path mapping)", source, path)
+            return False
+        if os.path.splitext(path)[1].lower() not in engine.VIDEO_EXTS:
+            qlog.debug("Not a video extension Dimmarr handles: %s", path)
+            return False
+        n = self.db.cancel_opposite(path, output == "undo", self._running_ids())     # the newer request wins
+        if n:
+            qlog.info("Dropped %d earlier queued %s request(s) for %s", n, "processing" if output == "undo" else "undo", path)
+        added = self.db.enqueue(path, langs, source, prio, force, output)
+        if added:
+            qlog.info("Queued (%s): %s", source, path)
+            self.wake.set()
+        return added
+
+    def _running_ids(self):
+        return [r["job"] for r in list(self.running.values()) if r.get("job")]
+
+    def _path_lock(self, path):
+        with self.lock:
+            return self.path_locks.setdefault(path, threading.RLock())
+
+    def bulk_allowed(self):
+        """(allowed, reason)"""
+        if self.db.kv_get("bulkPaused", False):
+            return False, "paused"
+        if self.cfg["activeHours"]:
+            now = time.strftime("%H:%M")
+            a, b = self.cfg["activeFrom"], self.cfg["activeTo"]
+            inside = a <= now < b if a <= b else (now >= a or now < b)
+            if not inside:
+                return False, f"outside active hours ({a}-{b})"
+        if self.cfg["pauseWhilePlaying"] and self.playing():
+            return False, "something is playing in Plex"
+        return True, ""
+
+    def downloads_waiting(self):
+        """is a new download (or something the user started by hand) being worked on or ready to start?"""
+        return bool(self.running.get("fast", {}).get("job")) or self.db.next_job(max_prio=PRIO_SCAN - 1) is not None
+
+    def _worker(self, name, bulk):
+        engine._tl.low = bulk and self.cfg["lowPriority"]
+        while not self.stop.is_set():
+            try:
+                if bulk:
+                    ok, why = self.bulk_allowed()
+                    if not ok:
+                        self.running[name] = {"waiting": why}
+                        self.wake.wait(30); self.wake.clear()
+                        continue
+                    if self.downloads_waiting():       # bulk work steps aside: it starts no new file meanwhile
+                        self.running[name] = {"waiting": "a new download goes first"}
+                        self.wake.wait(5); self.wake.clear()
+                        continue
+                    engine._tl.low = self.cfg["lowPriority"]
+                with self.lock:
+                    busy = [r["job"] for r in self.running.values() if r.get("job")]
+                    paths = [r["path"] for r in self.running.values() if r.get("job")]
+                    job = self.db.next_job(min_prio=PRIO_SCAN, skip=busy, skip_paths=paths) if bulk else \
+                        self.db.next_job(max_prio=PRIO_SCAN - 1, skip=busy, skip_paths=paths)
+                    if job:
+                        self.running[name] = {"job": job["id"], "path": job["path"], "source": job["source"],
+                                              "started": time.time()}
+                if not job:
+                    self.running.pop(name, None)
+                    self.wake.wait(5 if bulk else 2); self.wake.clear()
+                    continue
+                remuxed = self._run_job(job)
+                self.running.pop(name, None)
+                if bulk and remuxed and self.cfg["waitForPlex"] and self.plex():
+                    self._wait_plex(name)
+            except Exception:
+                qlog.error("Worker %s: unexpected error\n%s", name, traceback.format_exc())
+                self.running.pop(name, None)
+                time.sleep(5)
+
+    def _wait_plex(self, name, sleep=time.sleep):
+        self.running[name] = {"waiting": "Plex is analysing the last file"}
+        sleep(60)
+        waited, limit = 60, self.cfg["waitMax"] * 60
+        p = self.plex()
+        while waited < limit and not self.stop.is_set():
+            try:
+                if not p.busy():
+                    break
+            except Exception as e:
+                plog.debug("activities: %s", e)
+                break
+            sleep(30); waited += 30
+        if waited >= limit:
+            plog.info("Plex still busy after %d min, continuing", waited // 60)
+        else:
+            plog.debug("Plex idle after %ds", waited)
+        self.running.pop(name, None)
+        return waited
+
+    def _run_job(self, job):
+        """returns True when the library file was rewritten"""
+        path = job["path"]
+        if not self.in_library(path):
+            qlog.warning("Dropped from the queue (no longer inside a library folder): %s", path)
+            self.db.dequeue(job["id"])
+            return False
+        lk = self._path_lock(path)
+        with lk:
+            cfg = dict(self.cfg.data)
+            cfg["subtitleFolders"] = self.subtitle_folders()
+            fp = self.cfg.style_fingerprint()
+            p = self.plex()
+            prev_lang = None
+            output = self.output_for(job)
+            if p and self.cfg.conn("plex")["select"] != "never":
+                try:
+                    prev_lang = p.selected_language(path)
+                except Exception as e:
+                    plog.debug("selection lookup: %s", e)
+            t0 = time.time()
+            try:
+                if output == "undo":
+                    qlog.info("Undoing (%s): %s", job["source"], path)
+                    res = engine.undo(path, cfg, self.db, self.config_dir, job_langs=job["langs"],
+                                      is_playing=lambda v: v in self.playing())
+                else:
+                    qlog.info("Processing (%s, %s): %s", job["source"], output, path)
+                    res = engine.process(path, cfg, self.db, self.config_dir, job_langs=job["langs"], force=job["force"],
+                                         is_playing=lambda v: v in self.playing(), style_fp=fp, output=output,
+                                         settle=job["prio"] >= PRIO_SCAN)
+            except engine.Skip as s:
+                reason = str(s)
+                if reason.startswith("defer:"):
+                    qlog.info("Later (%s): %s", reason[6:], path)
+                    self.db.postpone(job["id"], DEFER_SECONDS)
+                    return False
+                qlog.info("Nothing to do (%s): %s", reason, path)
+                if reason == "file not found":
+                    self.forget_if_removed(path)
+                if reason != "up to date":
+                    self.db.add_history(path, None, "skipped", job["source"], {"reason": reason})
+                self.db.finish(job["id"])
+                return False
+            except Exception as e:
+                msg = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
+                qlog.error("Failed: %s: %s", path, msg, exc_info=not isinstance(e, RuntimeError))
+                self.db.add_history(path, None, "failed", job["source"], {"error": msg[:1000]})
+                for lang in (job["langs"] or []) if output != "undo" else []:
+                    if lang not in ("all", "auto"):
+                        self.db.put_track(path, lang, status="failed", err=msg[:500])
+                self.db.finish(job["id"])
+                return False
+            self.db.finish(job["id"])
+            for lang, event, detail in res.events:
+                detail = dict(detail, seconds=round(time.time() - t0, 1))
+                self.db.add_history(path, lang, event, job["source"], detail)
+                if event == "processed":
+                    qlog.info("Dimmed %s (%s → %s): %d lines, %d bright, %d darkest - %s", L.name(lang),
+                              detail.get("source"), detail.get("output"), detail.get("lines", 0), detail.get("bright", 0),
+                              detail.get("darkest", 0), path)
+                elif event == "undone":
+                    qlog.info("Undone %s (%s): %s", L.name(lang), detail.get("what"), path)
+            if res.select and p:
+                threading.Thread(target=self._plex_after, args=(path, res.targets, prev_lang, cfg), daemon=True).start()
+            return res.remuxed
+
+    def _plex_after(self, path, targets, prev_lang, cfg):
+        p = self.plex()
+        pc = self.cfg.conn("plex")
+        try:
+            if pc["refresh"]:
+                p.refresh(path)
+                plog.debug("Refresh requested: %s", path)
+            if pc["select"] == "never":
+                return
+            if pc["select"] == "same_language" and not prev_lang:
+                return
+            got = p.select_dimmed(path, targets, pc["select"], prev_lang, cfg["preferredLanguages"])
+            if got:
+                plog.info("Selected the dimmed %s subtitle: %s", L.name(got), path)
+            else:
+                plog.debug("Selection unchanged: %s", path)
+        except Exception as e:
+            plog.warning("After processing %s: %s", path, friendly(e))
+
+    # ------------------------------------------------------------ scan / mass apply
+    def roots(self):
+        return [r for r in self.cfg["rootFolders"] if os.path.isdir(r["path"])]
+
+    def in_library(self, path):
+        """True when path is inside one of the library folders (after resolving .. and symlinks)"""
+        if not path:
+            return False
+        rp = os.path.realpath(path)
+        for r in self.cfg["rootFolders"]:
+            rr = os.path.realpath(r["path"]).rstrip("/")
+            if rp == rr or rp.startswith(rr + "/"):
+                return True
+        return False
+
+    def forget_if_removed(self, path, confirmed=False):
+        """drop the records of a file that is really gone - not of one on a share that is just not mounted, and not
+        while Dimmarr itself is swapping it. confirmed: Sonarr/Radarr reported the delete (backups go right away;
+        otherwise they are kept for BACKUP_GRACE_DAYS in case the file was only moved)"""
+        with self._path_lock(path):
+            if not self._gone(path):
+                return False
+            self.drop_file(path, confirmed)
+            return True
+
+    def _gone(self, path):
+        try:
+            os.lstat(path)
+            return False                   # it is there
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False                   # cannot tell (permissions): keep the records
+        if os.path.lexists(os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".dimmarr.old")):
+            return False                   # in the middle of a replace
+        root = next((r["path"] for r in self.cfg["rootFolders"]
+                     if path.startswith(r["path"].rstrip("/") + "/")), None)
+        if not root:
+            return False
+        try:
+            if not os.listdir(root):
+                return False               # empty library folder: an unmounted share
+        except OSError:
+            return False                   # library folder missing or unreadable: keep the records
+        d = os.path.dirname(path)
+        while d != root and not os.path.isdir(d):
+            d = os.path.dirname(d)         # the movie/series folder itself may have been deleted
+        try:
+            if not os.listdir(d):
+                return False               # the nearest folder is empty: maybe a share mounted there is missing
+        except OSError:
+            return False
+        return True
+
+    def drop_file(self, path, confirmed=False):
+        """forget a video that is gone; the backups of subtitles Dimmarr overwrote for it are deleted when the
+        delete is confirmed, otherwise kept a while (an overwritten file that turns up elsewhere takes its backup)"""
+        for b in self.db.backups(path).values():
+            if confirmed:
+                engine.remove_backup(self.db, path, b)
+                qlog.info("Removed the backup of the %s subtitle (video deleted): %s", L.name(b["lang"]), path)
+        if not confirmed:
+            self.db.orphan_backups(path)
+        self.db.drop_file(path)
+
+    def moved(self, old, new):
+        """Sonarr/Radarr renamed a video: its backups follow it (the overwritten subtitle may have been renamed too)"""
+        if old == new:
+            return
+        ob, nb = os.path.basename(os.path.splitext(old)[0]), os.path.basename(os.path.splitext(new)[0])
+        od, nd = os.path.dirname(old), os.path.dirname(new)
+        with self._path_lock(old), self._path_lock(new):
+            for lang, b in self.db.backups(old).items():
+                orig = b["orig"]
+                if b["kind"] == "ext" and orig and os.path.basename(orig).startswith(ob + "."):
+                    sub = os.path.relpath(os.path.dirname(orig), od)
+                    tail = os.path.basename(orig)[len(ob):]
+                    for cand in (os.path.normpath(os.path.join(nd, sub, nb + tail)),
+                                 os.path.join(os.path.dirname(orig), nb + tail)):
+                        if os.path.exists(cand) and not os.path.exists(orig):
+                            orig = cand
+                            break
+                self.db.drop_backup(old, lang)
+                self.db.put_backup(new, lang, b["kind"], orig, b["backup"], b["meta"], b["written"])
+                qlog.info("Backup of the %s subtitle follows the renamed video: %s", L.name(lang), new)
+
+    def forget_deleted(self, paths, folders=()):
+        """Sonarr/Radarr deleted these files or folders: forget them now (after the files are really gone)"""
+        known = set(paths)
+        for f in folders:
+            known |= {p for (p,) in self.db.q("select path from files where substr(path, 1, ?) = ?",
+                                              (len(f.rstrip("/")) + 1, f.rstrip("/") + "/"))}
+            known |= {p for p in self.db.backup_paths() if p.startswith(f.rstrip("/") + "/")}
+        n = sum(self.forget_if_removed(p, confirmed=True) for p in sorted(known))
+        if n:
+            qlog.info("Forgot %d deleted file(s)", n)
+        return n
+
+    def walk_videos(self, walked=None):
+        exts = engine.VIDEO_EXTS
+        walked = {} if walked is None else walked
+        for r in self.cfg["rootFolders"]:
+            errors = []
+            n = 0
+            if not os.path.isdir(r["path"]):
+                walked[r["path"]] = (0, True)
+                continue
+            for d, dirs, files in os.walk(r["path"], onerror=errors.append):
+                dirs[:] = [x for x in dirs if not x.startswith(".") and x.lower() not in ("@eadir", "#recycle")]
+                for f in files:
+                    if f.lower().endswith(exts) and not f.startswith("."):
+                        n += 1
+                        yield r, os.path.join(d, f)
+            walked[r["path"]] = (n, bool(errors))
+
+    def _needs_auto(self, video, vs, cfg, installed, replaced, new_file):
+        """should the scan queue this file? new/changed subtitles or a replaced video since Dimmarr knows it"""
+        tracks = self.db.tracks(video)
+        if tracks and all(t.get("status") == "undone" for t in tracks.values()):
+            return False                   # the owner took Dimmarr's work out of this file
+        if replaced:
+            f = self.db.file(video)
+            if tracks or any(engine.wanted(l, cfg, None) for l in (f["langs"] if f else [])):
+                return True                # upgraded by Sonarr/Radarr: check it again
+        for x in engine.sidecars(video, cfg):
+            if x["ours"] or not x["lang"] or (x["forced"] and cfg["skipForced"]) or not engine.wanted(x["lang"], cfg, None):
+                continue
+            try:
+                mtime = os.path.getmtime(x["path"])
+            except OSError:
+                continue
+            t = tracks.get(x["lang"])
+            if not t:
+                if mtime > installed:
+                    return True
+            elif t.get("src") == "external":
+                if t.get("status") in ("done", "skipped") and t.get("ssig") != engine.sig(x["path"]):
+                    return True
+            elif mtime > (t.get("updated") or 0):
+                return True                # an external subtitle now replaces an embedded source
+        if new_file and not tracks:
+            try:
+                if os.path.getmtime(video) > installed:
+                    f = self.db.file(video)
+                    return any(engine.wanted(l, cfg, None) for l in (f["langs"] if f else []))
+            except OSError:
+                pass
+        return False
+
+    def scan(self):
+        """index the library (languages per file) and queue subtitles that appeared since Dimmarr was installed"""
+        t0 = time.time()
+        installed = self.db.kv_get("installed", time.time())
+        cfg = dict(self.cfg.data)
+        cfg["subtitleFolders"] = self.subtitle_folders()
+        seen, indexed, queued = set(), 0, 0
+        walked = {}                    # root -> (videos found, traversal errors)
+        prev_low = getattr(engine._tl, "low", False)
+        engine._tl.low = True
+        try:
+            for root, video in self.walk_videos(walked):
+                if self.stop.is_set():
+                    return
+                seen.add(video)
+                vs = engine.sig(video)
+                known = self.db.file(video)
+                info = (known or {}).get("info") or {}
+                replaced = False
+                if not known or known["vsig"] != vs or "embLangs" not in info:
+                    try:
+                        pr = engine.probe(video)
+                        v = engine.video_stream(pr)
+                        replaced = bool(known) and known["vsig"] != vs and info.get("ownSig") != vs
+                        info = {"video": engine.video_label(v), "duration": float(pr["format"].get("duration") or 0),
+                                "ownSig": info.get("ownSig") if info.get("ownSig") == vs else None,
+                                "embLangs": engine.emb_langs(pr, cfg)}
+                        indexed += 1
+                    except Exception as e:
+                        slog.warning("Cannot read %s: %s", video, e)
+                        continue
+                # sidecars are listed on every scan, so new external subtitles show up in Mass Apply
+                ext = {x["lang"] for x in engine.sidecars(video, cfg)
+                       if not x["ours"] and (x["lang"] or cfg["includeUndetermined"]) and not (x["forced"] and cfg["skipForced"])}
+                langs = sorted(set(info.get("embLangs") or []) | {l or "und" for l in ext} |
+                               set(self.db.backups(video)))     # originals Dimmarr replaced inside the video
+                if not known or known["vsig"] != vs or known["langs"] != langs:
+                    self.db.put_file(video, vs, info, langs)
+                if not cfg["autoProcessNew"]:
+                    continue
+                if self._needs_auto(video, vs, cfg, installed, replaced, known is None):
+                    if self.db.enqueue(video, None, "scan", PRIO_SCAN, False):
+                        queued += 1
+            gone = []
+            for r in self.cfg["rootFolders"]:
+                found, failed = walked.get(r["path"], (0, True))
+                prefix = r["path"].rstrip("/") + "/"
+                rows = self.db.q("select path from files where substr(path, 1, ?) = ?", (len(prefix), prefix))
+                if failed or (found == 0 and rows):
+                    slog.warning("Library folder %s could not be read completely (or is empty) - keeping its records",
+                                 r["path"])
+                    continue
+                gone += [p for (p,) in rows if p not in seen]
+            n_gone = sum(self.forget_if_removed(p) for p in gone)
+            slog.info("Library scan: %d files, %d (re)indexed, %d removed, %d queued, %.0fs",
+                      len(seen), indexed, n_gone, queued, time.time() - t0)
+            if queued:
+                self.wake.set()
+        finally:
+            engine._tl.low = prev_low
+
+    def mass_candidates(self, langs, scope=None, mode="missing", kinds=None):
+        """files for Mass Apply. langs: list or ['all']; scope: list of folder prefixes; mode: missing|outdated|all"""
+        fp = self.cfg.style_fingerprint()
+        roots = {r["path"]: r["type"] for r in self.cfg["rootFolders"]}
+        out = []
+        for path, langs_json in self.db.q("select path, langs from files"):
+            if not any(path.startswith(r.rstrip("/") + "/") for r in roots):
+                continue
+            if scope and not any(path == s or path.startswith(s.rstrip("/") + "/") for s in scope):
+                continue
+            if kinds:
+                rt = next((t for r, t in roots.items() if path.startswith(r + "/")), None)
+                if rt not in kinds:
+                    continue
+            have = json.loads(langs_json or "[]")
+            target = have if "all" in langs else [l for l in have if l in langs]
+            if not target:
+                continue
+            if mode == "all":
+                out.append(path); continue
+            tr = self.db.tracks(path)
+            if mode == "missing" and any(tr.get(l, {}).get("status") not in ("done", "undone") for l in target):
+                out.append(path)
+            elif mode == "outdated" and any(tr.get(l, {}).get("status") == "done" and tr[l].get("style") != fp
+                                            for l in target):
+                out.append(path)
+            elif mode == "undo" and any(tr.get(l, {}).get("status") == "done" for l in target):
+                out.append(path)
+        order = self.cfg["order"]
+        if order == "name":
+            out.sort()
+        else:
+            def mt(p):
+                try:
+                    return os.path.getmtime(p)
+                except OSError:
+                    return 0
+            out.sort(key=mt, reverse=(order == "newest"))
+        return out
+
+    def mass_apply(self, langs, scope=None, mode="missing", kinds=None, output=None):
+        if output not in (None,) + engine.OUTPUTS:
+            raise ValueError("output must be " + ", ".join(engine.OUTPUTS))
+        output = "undo" if mode == "undo" else (output or self.cfg["massOutputMode"])
+        files = self.mass_candidates(langs, scope, mode, kinds)
+        running = self._running_ids()
+        for f in files:                    # the newer request wins over a queued one of the other kind
+            self.db.cancel_opposite(f, mode == "undo", running)
+        n = self.db.enqueue_many(files, "mass undo" if mode == "undo" else "mass apply",
+                                 PRIO_MASS_UNDO if mode == "undo" else PRIO_MASS, mode == "all", langs, output)
+        qlog.info("Mass Apply: %d files queued (languages: %s, %s, %s)", n, ", ".join(langs), mode, output)
+        self.wake.set()
+        return n
+
+    def language_stats(self):
+        counts, done = {}, {}
+        for (langs_json,) in self.db.q("select langs from files"):
+            for l in json.loads(langs_json or "[]"):
+                counts[l] = counts.get(l, 0) + 1
+        for lang, n in self.db.q("select lang, count(*) from tracks where status='done' group by 1"):
+            done[lang] = n
+        fp = self.cfg.style_fingerprint()
+        outdated = dict(self.db.q("select lang, count(*) from tracks where status='done' and style!=? group by 1", (fp,)))
+        return [{"code": c, "name": L.name(c), "files": n, "dimmed": done.get(c, 0), "outdated": outdated.get(c, 0)}
+                for c, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+
+    # ------------------------------------------------------------ Bazarr
+    def poll_bazarr(self):
+        if not self.enabled("bazarr"):
+            return
+        b = self.connection("bazarr")
+        try:
+            events = b.recent()
+        except Exception as e:
+            blog.warning("History: %s", friendly(e))
+            return
+        seen = set(self.db.kv_get("bazarrSeen", []))
+        retry = self.db.kv_get("bazarrRetry", {})
+        first = not seen and not self.db.kv_get("bazarrPrimed", False)
+        new = [e for e in events if e["key"] not in seen]
+        failed = set()
+        if first:
+            blog.info("Connected to Bazarr history (%d earlier events ignored; use Mass Apply for the existing library)",
+                      len(events))
+            self.db.kv_set("bazarrPrimed", True)
+        else:
+            for e in new:
+                video = b.video_for(e)
+                problem = None
+                if not video:
+                    problem = f"Could not find the video for {e['subtitle']}"
+                elif not os.path.exists(video):
+                    problem = f"Video not visible to Dimmarr (check path mappings): {video}"
+                elif not self.in_library(video):
+                    problem = f"Video is outside the library folders: {video}"
+                if problem:
+                    n = retry.get(e["key"], 0) + 1
+                    if n < 10:
+                        failed.add(e["key"]); retry[e["key"]] = n
+                        blog.info("%s - will retry", problem)
+                    else:
+                        retry.pop(e["key"], None)
+                        blog.warning("%s - giving up", problem)
+                    continue
+                retry.pop(e["key"], None)
+                sub_dir = os.path.dirname(e["subtitle"])
+                if sub_dir != os.path.dirname(video):
+                    rel = os.path.relpath(sub_dir, os.path.dirname(video))
+                    entry = rel if not rel.startswith("..") else sub_dir     # "Subs" (relative) or an absolute folder
+                    learned = self.db.kv_get("learnedSubtitleDirs", [])
+                    if entry not in learned and entry not in self.subtitle_folders() and len(learned) < 20:
+                        self.db.kv_set("learnedSubtitleDirs", learned + [entry])
+                        blog.info("Learned subtitle folder %s", entry)
+                blog.info("New %s subtitle: %s", L.name(e["lang"]) if e["lang"] else "", e["subtitle"])
+                self.enqueue(video, "bazarr", PRIO_NEW, None, True)
+        keep = [e["key"] for e in events if e["key"] not in failed] + \
+            [k for k in self.db.kv_get("bazarrSeen", []) if k not in {x["key"] for x in events}]
+        self.db.kv_set("bazarrSeen", keep[:1000])
+        self.db.kv_set("bazarrRetry", {k: v for k, v in retry.items() if k in {x["key"] for x in events}})
+
+    # ------------------------------------------------------------ library (for the UI)
+    def _library_items(self, kind):
+        """the series or movies: from Sonarr/Radarr when connected, else the folders under the library folders"""
+        cached = self._items.get(kind)
+        if cached and time.time() < cached[0]:
+            return cached[1]
+        arr = "sonarr" if kind == "series" else "radarr"
+        items, keep = None, 300
+        if self.enabled(arr):
+            try:
+                items = self.connection(arr).items()
+            except Exception as e:
+                logging.getLogger("dimmarr.connections").warning("%s library: %s", arr.title(), friendly(e))
+        if items is None:
+            items, keep = [], 60
+            for r in self.cfg["rootFolders"]:
+                if r["type"] != kind or not os.path.isdir(r["path"]):
+                    continue
+                for d in sorted(os.listdir(r["path"])):
+                    p = os.path.join(r["path"], d)
+                    if os.path.isdir(p) and not d.startswith("."):
+                        m = re.search(r"\((\d{4})\)", d)
+                        items.append({"id": None, "title": re.sub(r"\s*\(\d{4}\)\s*$", "", d), "sortTitle": d.lower(),
+                                      "year": int(m.group(1)) if m else None, "path": p, "status": "", "network": ""})
+        self._items[kind] = (time.time() + keep, items)
+        return items
+
+    def titles(self, paths):
+        """what to call videos in lists instead of their file names: {path: "Movie (2019)" or "Show S01E02"}"""
+        folders = {it["path"]: (kind, it) for kind in ("series", "movies") for it in self._library_items(kind)}
+        out = {}
+        for p in set(paths):
+            d = os.path.dirname(p)
+            while d not in folders and len(d) > 1:
+                d = os.path.dirname(d)
+            if d not in folders:
+                continue
+            kind, it = folders[d]
+            if kind == "movies":
+                out[p] = it["title"] + (f" ({it['year']})" if it.get("year") else "")
+                continue
+            name = os.path.basename(p)
+            m = re.search(r"(?<![A-Za-z0-9])S(\d{1,4})[ ._-]?E(\d{1,4})(?:-?E(\d{1,4}))?", name, re.I)
+            day = re.search(r"(?<!\d)(\d{4})[ ._-](\d{2})[ ._-](\d{2})(?!\d)", name)
+            if m:
+                out[p] = f"{it['title']} S{int(m.group(1)):02}E{int(m.group(2)):02}" + \
+                    (f"-E{int(m.group(3)):02}" if m.group(3) else "")
+            elif day:
+                out[p] = f"{it['title']} {day.group(1)}-{day.group(2)}-{day.group(3)}"
+        return out
+
+    def library(self, kind):
+        """series or movies with what Dimmarr knows about their files"""
+        arr = "sonarr" if kind == "series" else "radarr"
+        items = self._library_items(kind)
+        stats = self._folder_stats()
+        out = []
+        for it in items:
+            s = stats.get(it["path"], {})
+            out.append(dict(it, source=arr if it["id"] is not None else "folder", files=s.get("files", 0),
+                            withSubs=s.get("withSubs", 0), dimmed=s.get("dimmed", 0), failed=s.get("failed", 0),
+                            languages=sorted(s.get("languages", set()))))
+        return sorted(out, key=lambda x: x["sortTitle"].lower())
+
+    def _folder_stats(self):
+        cfg = self.cfg.data
+        roots = [r["path"] for r in self.cfg["rootFolders"]]
+        stats = {}
+        def top(p):
+            for r in roots:
+                if p.startswith(r + "/"):
+                    return r + "/" + p[len(r) + 1:].split("/", 1)[0]
+            return None
+        for path, langs_json in self.db.q("select path, langs from files"):
+            t = top(path)
+            if not t:
+                continue
+            s = stats.setdefault(t, {"files": 0, "withSubs": 0, "dimmed": 0, "failed": 0, "languages": set()})
+            s["files"] += 1
+            langs = json.loads(langs_json or "[]")
+            if any(engine.wanted(l, cfg, None) for l in langs):     # "with subtitles" = ones Dimmarr would dim
+                s["withSubs"] += 1
+            s["languages"].update(langs)
+        done = {}
+        for path, status in self.db.q("select path, status from tracks"):
+            done.setdefault(path, set()).add(status)
+        for path, sts in done.items():
+            t = top(path)
+            if t and t in stats:
+                if "done" in sts:
+                    stats[t]["dimmed"] += 1
+                if "failed" in sts:
+                    stats[t]["failed"] += 1
+        return stats
+
+    def item_files(self, folder):
+        cfg = self.cfg.data
+        fp = self.cfg.style_fingerprint()
+        out = []
+        prefix = folder.rstrip("/") + "/"
+        inside = ("substr(path, 1, ?) = ?", (len(prefix), prefix))       # not LIKE: folder names contain % and _
+        queued = {p for (p,) in self.db.q(f"select path from queue where {inside[0]}", inside[1])}
+        for path, vsig, info, langs in self.db.q(f"select path, vsig, info, langs from files where {inside[0]} order by path",
+                                                 inside[1]):
+            tr = self.db.tracks(path)
+            out.append({"path": path, "name": os.path.basename(path), "rel": path[len(prefix):],
+                        "info": json.loads(info or "null"), "languages": json.loads(langs or "[]"),
+                        "queued": path in queued,
+                        "tracks": {l: {"status": t["status"], "outdated": t["status"] == "done" and t["style"] != fp,
+                                       "stats": t["stats"], "error": t["err"], "updated": t["updated"]}
+                                   for l, t in tr.items()}})
+        return out
+
+    def poster(self, kind, item_id):
+        cache = os.path.join(self.config_dir, "cache", "posters", kind)
+        os.makedirs(cache, exist_ok=True)
+        f = os.path.join(cache, f"{int(item_id)}.jpg")
+        if os.path.exists(f) and time.time() - os.path.getmtime(f) < 7 * 86400:
+            return engine.slurp(f, "rb")
+        data = self.connection(kind).poster(int(item_id))
+        engine.spit(f + ".tmp", data, "wb"); os.replace(f + ".tmp", f)
+        return data
+
+    # ------------------------------------------------------------ system
+    def ffmpeg_version(self):
+        if getattr(self, "_ffv", None):
+            return self._ffv
+        try:
+            r = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=10)
+            self._ffv = r.stdout.split("\n")[0].replace("ffmpeg version ", "").split(" ")[0]
+            return self._ffv
+        except Exception as e:
+            return f"not found ({e})"
+
+    def gpu_info(self):
+        if getattr(self, "_gpu", None) and time.time() - self._gpu[0] < 600:
+            return self._gpu[1]
+        self._gpu = (time.time(), self._gpu_info())
+        return self._gpu[1]
+
+    def _gpu_info(self):
+        if engine._have_nvidia():
+            try:
+                r = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                                   capture_output=True, text=True, timeout=10)
+                if r.returncode == 0:
+                    return "NVIDIA " + r.stdout.strip().split("\n")[0]
+            except Exception:
+                pass
+            return "NVIDIA"
+        if os.path.exists(self.cfg["vaapiDevice"]):
+            return f"VAAPI device {self.cfg['vaapiDevice']}"
+        return "none (CPU decoding)"
+
+    def status(self):
+        def size(p):
+            try:
+                return os.path.getsize(p)
+            except OSError:
+                return 0
+        luma = os.path.join(self.config_dir, "luma")
+        luma_size = sum(size(os.path.join(luma, f)) for f in os.listdir(luma)) if os.path.isdir(luma) else 0
+        du = shutil.disk_usage(self.config_dir)
+        counts = self.db.status_counts()
+        return {"version": __version__, "python": platform.python_version(), "ffmpeg": self.ffmpeg_version(),
+                "gpu": self.gpu_info(), "gpuMode": engine.GPU_STATE["mode"], "gpuFallbacks": engine.GPU_STATE["fallbacks"],
+                "startTime": self.started, "configDir": self.config_dir, "dbSize": size(os.path.join(self.config_dir, "dimmarr.db")),
+                "lumaCache": luma_size, "configFree": du.free, "os": platform.platform(),
+                "indexed": self.db.q("select count(*) from files")[0][0],
+                "dimmed": counts.get("done", 0), "failed": counts.get("failed", 0), "skipped": counts.get("skipped", 0),
+                "queued": self.db.queue_count(), "lastHour": self.db.done_last_hour(),
+                "bulkPaused": self.db.kv_get("bulkPaused", False), "update": self.update_info}
+
+    def health(self):
+        issues = []
+        if not self.cfg["rootFolders"]:
+            issues.append({"type": "warning", "source": "Library", "message": "No library folders. Connect Sonarr/Radarr "
+                           "or add folders in Settings → Media Management.", "link": "/settings/media"})
+        for r in self.cfg["rootFolders"]:
+            if not os.path.isdir(r["path"]):
+                issues.append({"type": "error", "source": "Library", "message": f"Library folder missing: {r['path']}",
+                               "link": "/settings/media"})
+        for kind, st in self.conn_state.items():
+            if not st["ok"]:
+                issues.append({"type": "error", "source": kind.title(), "message": st["message"],
+                               "link": "/settings/connections"})
+        if engine.GPU_STATE["fallbacks"]:
+            lf = engine.GPU_STATE["last_fallback"] or {}
+            issues.append({"type": "warning", "source": "Decoding", "message":
+                           f"Hardware decoding failed {engine.GPU_STATE['fallbacks']} times, CPU was used "
+                           f"({lf.get('error', '')[:120]})", "link": "/system/logs"})
+        if self.cfg["gpu"] == "nvidia" and not engine._have_nvidia():
+            issues.append({"type": "warning", "source": "Decoding", "message": "NVIDIA selected but no NVIDIA GPU is "
+                           "visible in the container (--gpus all / runtime: nvidia)", "link": "/settings/processing"})
+        if self.ffmpeg_version().startswith("not found"):
+            issues.append({"type": "error", "source": "System", "message": "ffmpeg not found", "link": "/system/status"})
+        if shutil.disk_usage(self.config_dir).free < 1 << 30:
+            issues.append({"type": "warning", "source": "System", "message": "Less than 1 GB free in the config folder",
+                           "link": "/system/status"})
+        if self.update_info and self.update_info.get("available"):
+            issues.append({"type": "info", "source": "Updates", "message":
+                           f"Dimmarr {self.update_info['latest']} is available", "link": "/system/updates"})
+        return issues
+
+    def housekeeping(self):
+        self.db.prune_history(self.cfg["historyRetention"])
+        gone = [p for p in self.db.backup_paths() if not os.path.exists(p)]
+        for p in gone:
+            self.forget_if_removed(p)
+        nb = 0
+        for b in self.db.orphaned_backups(older_than=time.time() - BACKUP_GRACE_DAYS * 86400):
+            engine.remove_backup(self.db, b["path"], b)
+            nb += 1
+        if nb:
+            logging.getLogger("dimmarr.tasks").info("Housekeeping: %d backups of deleted videos removed", nb)
+        poster_dir = os.path.join(self.config_dir, "cache", "posters")
+        n = 0
+        for d, _, files in os.walk(poster_dir):
+            for f in files:
+                p = os.path.join(d, f)
+                if time.time() - os.path.getmtime(p) > 30 * 86400:
+                    os.remove(p); n += 1
+        logging.getLogger("dimmarr.tasks").info("Housekeeping: history older than %d days pruned, %d old posters removed",
+                                                self.cfg["historyRetention"], n)
+
+    def check_update(self):
+        repo = self.cfg["githubRepo"]
+        try:
+            req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases",
+                                         headers={"User-Agent": "Dimmarr", "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                rels = [x for x in json.loads(r.read()) if not x.get("draft")]
+        except Exception as e:
+            logging.getLogger("dimmarr.updates").debug("Update check: %s", e)
+            return
+        def ver(s):
+            return tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+        latest = rels[0]["tag_name"].lstrip("v") if rels else __version__
+        self.update_info = {"latest": latest, "available": ver(latest) > ver(__version__), "checked": time.time(),
+                            "releases": [{"version": x["tag_name"].lstrip("v"), "date": x.get("published_at"),
+                                          "notes": x.get("body") or "", "url": x.get("html_url")} for x in rels[:10]]}
+        if self.update_info["available"]:
+            logging.getLogger("dimmarr.updates").info("Dimmarr %s is available (running %s)", latest, __version__)
+
+    def cleanup_leftovers(self):
+        n = 0
+        tmp = os.path.join(self.config_dir, "tmp")
+        if os.path.isdir(tmp):
+            for f in os.listdir(tmp):
+                try:
+                    os.remove(os.path.join(tmp, f)); n += 1
+                except OSError:
+                    pass
+        for r in self.roots():
+            for d, dirs, files in os.walk(r["path"]):
+                dirs[:] = [x for x in dirs if not x.startswith(".")]
+                for f in files:
+                    p = os.path.join(d, f)
+                    if f.startswith(".") and f.endswith(".dimmarr.old"):
+                        video = os.path.join(d, f[1:-len(".dimmarr.old")])
+                        if engine.publish_new(p, video):
+                            log.warning("Restored %s after an interrupted replace", video)
+                        else:
+                            log.warning("Found %s next to %s - left alone, please check", f, video)
+                    elif f.startswith(".") and ".dimmarr.tmp" in f:
+                        try:
+                            os.remove(p); n += 1
+                        except OSError:
+                            pass
+        return n
+
+    def queue_view(self, limit=500):
+        items = self.db.queue_list(limit)
+        running = {r["job"]: r for r in list(self.running.values()) if r.get("job")}
+        titles = self.titles(it["path"] for it in items)
+        for it in items:
+            it["title"] = titles.get(it["path"])
+            r = running.get(it["id"])
+            it["state"] = "processing" if r else ("waiting" if it["notbefore"] > time.time() else "queued")
+            it["output"] = self.output_for(it)
+            if r:
+                it["started"] = r["started"]
+        waits = [{"worker": k, "reason": v["waiting"]} for k, v in list(self.running.items()) if v.get("waiting")]
+        return {"total": self.db.queue_count(), "items": items, "waiting": waits,
+                "bulkPaused": self.db.kv_get("bulkPaused", False)}
