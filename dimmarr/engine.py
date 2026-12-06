@@ -2,7 +2,7 @@
 (embedded track or external file). The library file is only ever replaced atomically after verification."""
 import array, hashlib, json, logging, math, os, re, shutil, statistics, subprocess, tempfile, threading, time, zlib
 
-from . import languages as L, pgs
+from . import languages as L, mkv, pgs
 
 log = logging.getLogger("dimmarr.engine")
 
@@ -1026,6 +1026,23 @@ def _remux_cmd(video, info, drop, sub_files):
         maps += ["-map", str(first + n)]
     return ["ffmpeg", "-v", "warning", "-nostdin", "-y"] + inputs + maps + MUX_ARGS
 
+MISPLACED_SECONDS = 2.0      # a track in place is within half a second; 0.3.1 and earlier left some minutes behind
+
+def misplaced(video, info, cfg):
+    """languages whose dimmed track inside this MKV is stored far behind its moments in the file (written before
+    _remux_cmd was fixed): they need the video written again even when their lines did not change"""
+    if not video.lower().endswith(".mkv"):
+        return set()
+    try:
+        lags = mkv.subtitle_lags(video)
+    except (OSError, ValueError):
+        return set()
+    subs = [s["index"] for s in info["streams"] if s.get("codec_type") == "subtitle"]
+    if not lags or len(lags) != len(subs) or max(lags) <= MISPLACED_SECONDS:
+        return set()
+    lag = dict(zip(subs, lags))
+    return {x["lang"] or "und" for x in embedded(info, cfg) if x["ours"] and lag[x["index"]] > MISPLACED_SECONDS}
+
 def process(video, cfg, db, state_dir, **kw):
     """returns Result; raises Skip (nothing to do / not now) or RuntimeError (failed, library untouched).
     job_langs: only these languages; force: also what looks up to date; style_fp: the style settings' fingerprint
@@ -1099,6 +1116,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
     # each other
     how = measure_how(cfg, v)
     measuring = {}
+    misplaced_langs = None        # read once, and only when a dimmed track inside the video looks up to date
     low = getattr(_tl, "low", False)
     def measure_now():
         _tl.low = low
@@ -1218,7 +1236,14 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             stats = {"lines": len(rows), "bright": sum(l_ == hi_ for l_ in lv), "darkest": sum(l_ <= lo + 5 for l_ in lv),
                      "source": desc, "kind": kind, "cached": cached, "last_end": max(b_ for _, b_, _ in cues), "vsig": vsig0,
                      "output": mode, "duration": finfo["duration"], "measureSeconds": None if cached else measure_s}
-            if have_out and title_ok and p.get("colored_hash") == chash and not extract_to:
+            unchanged = have_out and title_ok and p.get("colored_hash") == chash and not extract_to
+            if unchanged and (mode == "embedded" or (ow or {}).get("kind") == "emb"):     # a track inside the video
+                if misplaced_langs is None:
+                    misplaced_langs = misplaced(video, info, cfg)
+                if lang in misplaced_langs:
+                    log.info("  [%s] the dimmed track is stored far from its place in the file: writing it again", lang)
+                    unchanged = False
+            if unchanged:
                 db.put_track(video, lang, src=desc, ssig=ssig, status="done", style=style_fp, stats=stats, err=None)
                 res.events.append((lang, "unchanged", stats))
                 continue

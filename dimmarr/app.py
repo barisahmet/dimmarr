@@ -82,6 +82,9 @@ class App:
         self._task("Check for Updates", lambda: 86400, self.check_update, first_delay=120,
                    enabled=lambda: self.cfg["updateCheck"])
         self._task("Test Connections", lambda: 900, self.test_all_connections, first_delay=3)
+        # once after the update that fixed it, and from then on only when started by hand
+        self._task("Repair Dimmed Tracks", lambda: 0 if self.db.kv_get("placementChecked") else 86400,
+                   self.repair_placement, first_delay=300)
 
     def _on_settings(self, changed):
         if "logLevel" in changed:
@@ -1162,6 +1165,31 @@ class App:
             if self.db.kv_get("notifiedVersion") != latest:
                 self.db.kv_set("notifiedVersion", latest)
                 self.notify("update", f"Dimmarr {latest} is out (you have {__version__}).")
+
+    def repair_placement(self):
+        """Dimmarr 0.3.1 and earlier could store a dimmed track inside an MKV minutes behind its moments (see
+        engine._remux_cmd), and players then showed no subtitles after a while. Every MKV with a dimmed track is
+        checked from its index, and the ones affected are queued to be written again."""
+        n = checked = 0
+        for path in self.db.dimmed_paths():
+            if self.stop.is_set():
+                return
+            if not path.lower().endswith(".mkv") or not os.path.exists(path):
+                continue
+            checked += 1
+            try:
+                lags = engine.mkv.subtitle_lags(path)
+                if not lags or max(lags) <= engine.MISPLACED_SECONDS:
+                    continue
+                langs = engine.misplaced(path, engine.probe(path), self.cfg)
+            except Exception as e:
+                logging.getLogger("dimmarr.tasks").warning("Could not check %s: %s", path, e)
+                continue
+            if langs and self.enqueue(path, "repair", PRIO_SCAN, sorted(langs), True):
+                n += 1
+        self.db.kv_set("placementChecked", True)
+        logging.getLogger("dimmarr.tasks").info("Repair Dimmed Tracks: %d videos checked, %d queued to be written again",
+                                                checked, n)
 
     def cleanup_leftovers(self):
         n = 0

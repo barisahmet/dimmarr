@@ -2,7 +2,7 @@
 A 20 s clip: black for 10 s, white for 10 s; one subtitle line in each half."""
 import http.cookiejar, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from dimmarr import config as C, engine as E, pgs as P, web as W
+from dimmarr import config as C, engine as E, mkv as M, pgs as P, web as W
 from dimmarr.app import App
 from dimmarr.db import DB
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -749,6 +749,75 @@ class Engine(unittest.TestCase):
         for x in subs(v):
             for t, near in places(v, x["index"]):
                 self.assertLess(abs(near - t), 1.5, f"after undo, track {x['index']}: {t} s stored near {near} s")
+
+    def sparse_video(self, tr=True):
+        """emb_es.mkv plus a forced track with a line at the start and one near the end, and a key frame every
+        second (the index only knows where those are, and so how far behind a line is stored)"""
+        forced = os.path.join(self.d, "forced.srt")
+        wr(forced, srt([("00:00:00,500", "00:00:00,900", "Kapı"), ("00:00:18,000", "00:00:19,000", "Son")]))
+        v = os.path.join(self.lib, "Show - S01E01.mkv")
+        sh("ffmpeg", "-v", "error", "-i", f"{SRC}/emb_es.mkv", "-i", forced, "-map", "0", "-map", "1", "-c", "copy",
+           "-c:v", "libx264", "-g", "25", "-c:s", "srt", "-metadata:s:s:1", "language=por", "-disposition:s:1", "forced", v)
+        if tr:
+            shutil.copy(f"{SRC}/tr.srt", os.path.splitext(v)[0] + ".tr.srt")
+        return v
+
+    def misplace(self, v, lang3):
+        """write v again the way 0.3.1 did: Dimmarr's track in lang3 added from a file, next to the forced track"""
+        x = [s_ for s_ in subs(v) if tg(s_).get("language") == lang3 and tg(s_).get("dimmarr")][0]
+        ours, broken = os.path.join(self.d, "ours.srt"), os.path.join(self.d, "broken.mkv")
+        sh("ffmpeg", "-v", "error", "-y", "-i", v, "-map", f"0:{x['index']}", "-c", "copy", ours)
+        n = len(subs(v)) - 1
+        sh("ffmpeg", "-v", "error", "-y", "-i", v, "-i", ours, "-map", "0", "-map", f"-0:{x['index']}", "-map", "1",
+           "-c", "copy", "-copyts", f"-metadata:s:s:{n}", f"language={lang3}",
+           f"-metadata:s:s:{n}", f"title={tg(x).get('title', '')}", f"-metadata:s:s:{n}", "DIMMARR=1", broken)
+        os.replace(broken, v)
+        lags = M.subtitle_lags(v)
+        self.assertGreater(lags[-1], E.MISPLACED_SECONDS, "the old way of writing really stores it out of place")
+        self.assertLess(max(lags[:-1]), 1)
+
+    def test_38_a_dimmed_track_stored_out_of_place_is_repaired(self):
+        v = self.sparse_video()
+        self.assertTrue(self.run_(v).remuxed)
+        self.assertEqual(E.misplaced(v, E.probe(v), self.cfg), set())
+        self.assertLess(max(M.subtitle_lags(v)), 1)
+        self.misplace(v, "tur")
+        self.assertEqual(E.misplaced(v, E.probe(v), self.cfg), {"tr"})
+        self.assertEqual(E.misplaced(f"{SRC}/plain.mp4", probe(f"{SRC}/plain.mp4"), self.cfg), set(), "only MKVs are read")
+        # the repair task finds it and queues it
+        cfgdir = os.path.join(self.d, "config"); os.makedirs(cfgdir)
+        wr(os.path.join(cfgdir, "config.json"), json.dumps({"rootFolders": [{"path": os.path.join(self.d, "lib"), "type": "series"}]}))
+        app = App(cfgdir)
+        try:
+            for p in (v, f"{SRC}/emb_es.mkv"):
+                app.db.put_track(p, "tr", status="done")
+            app.repair_placement()
+            self.assertEqual([(j["path"], j["langs"], j["force"], j["source"]) for j in app.db.queue_list()],
+                             [(v, ["tr"], True, "repair")])
+            self.assertTrue(app.db.kv_get("placementChecked"))
+        finally:
+            app.db.c.close()
+        # processing it again writes the video again although the lines are the same
+        res = self.run_(v, force=True)
+        self.assertTrue(res.remuxed)
+        self.assertEqual([e[:2] for e in res.events if e[0] == "tr"], [("tr", "processed")])
+        self.assertLess(max(M.subtitle_lags(v)), 1)
+        self.assertEqual([tg(x).get("language") for x in subs(v) if tg(x).get("dimmarr")].count("tur"), 1, "one dimmed track")
+        res = self.run_(v, force=True)
+        self.assertFalse(res.remuxed, "in place now: nothing to write")
+
+    def test_39_an_overwritten_track_stored_out_of_place_is_repaired(self):
+        v = self.sparse_video(tr=False)
+        self.cfg.update(overwriteEmbedded="replace")
+        self.assertTrue(self.run_(v, output="overwrite").remuxed)
+        self.assertEqual(set(self.db.backups(v)), {"es"})
+        self.misplace(v, "spa")
+        self.assertEqual(E.misplaced(v, E.probe(v), self.cfg), {"es"})
+        res = self.run_(v, force=True)
+        self.assertTrue(res.remuxed)
+        self.assertLess(max(M.subtitle_lags(v)), 1)
+        self.assertEqual([tg(x).get("language") for x in subs(v)].count("spa"), 1, "still one Spanish track")
+        self.assertEqual(set(self.db.backups(v)), {"es"}, "the original stays in its backup")
 
     def test_24_embedded_track_is_only_read_when_there_is_work(self):
         v = self.video("emb_es.mkv", tr=False)

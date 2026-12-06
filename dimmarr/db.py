@@ -117,6 +117,9 @@ class DB:
         return {r[0]: {"src": r[1], "ssig": r[2], "status": r[3], "colored_hash": r[4], "style": r[5],
                        "stats": json.loads(r[6] or "null"), "err": r[7], "updated": r[8]} for r in rows}
 
+    def dimmed_paths(self):
+        return [r[0] for r in self.q("select distinct path from tracks where status='done' order by path")]
+
     def put_track(self, path, lang, **kw):
         cur = self.tracks(path).get(lang, {})
         cur.update(kw)

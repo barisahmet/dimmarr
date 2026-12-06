@@ -1,8 +1,12 @@
 # Changelog
 
+## 0.3.3
+
+Videos that 0.3.1 and earlier wrote with the dimmed track out of place are found and written again by themselves, once, after the update; System → Tasks → Repair Dimmed Tracks does it again whenever you like.
+
 ## 0.3.2
 
-Fixed: in a video with a subtitle track that has long pauses (a forced track, say), the dimmed track could be stored far from its place in the file, and players showed no subtitles after the first minutes. To repair a video that is already affected, process it again with "Do it again even if nothing changed".
+Fixed: in a video with a subtitle track that has long pauses (a forced track, say), the dimmed track could be stored far from its place in the file, and players showed no subtitles after the first minutes.
 
 ## 0.3.1
 
