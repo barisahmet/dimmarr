@@ -2,14 +2,10 @@
 
 ## 0.3.3
 
-- Added an automatic repair for videos affected by the issue fixed in 0.3.2
-- Runs once after the update
-- Run it again any time: System → Tasks → Repair Dimmed Tracks
-
-## 0.3.2
-
 - Fixed an issue where subtitles stopped showing after a few minutes
 - Happened in videos that also have a forced subtitle track
+- Affected videos are repaired automatically after the update
+- Run the repair again any time: System → Tasks → Repair Dimmed Tracks
 
 ## 0.3.1
 
