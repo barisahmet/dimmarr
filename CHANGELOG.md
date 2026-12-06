@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+Fixed: in a video with a subtitle track that has long pauses (a forced track, say), the dimmed track could be stored far from its place in the file, and players showed no subtitles after the first minutes. To repair a video that is already affected, process it again with "Do it again even if nothing changed".
+
 ## 0.3.1
 
 Experimental: Plex can keep the people you share your server with on the original subtitle while you get the dimmed one.

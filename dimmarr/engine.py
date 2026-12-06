@@ -1005,6 +1005,27 @@ def _sub_input(path, fmt):
     """ffmpeg input arguments for a subtitle file Dimmarr wrote (always UTF-8)"""
     return (["-sub_charenc", "UTF-8", "-f", "srt"] if fmt == "srt" else []) + ["-i", path]
 
+# ffmpeg reads the inputs of a remux side by side and always goes on with the one whose track is furthest behind.
+# A subtitle track in the video with long pauses (a forced track with four lines in an hour) keeps the whole video
+# "behind": ffmpeg goes on reading the video and lets a subtitle file added to it wait until that track has its next
+# line. The added lines then land in one block far after their time, and a player that reads the file in order
+# shows none of them. So the video's own subtitle tracks are read from a second opening of the same file, which
+# runs ahead on its own and never holds anything back; picture and sound come from the first.
+def _remux_cmd(video, info, drop, sub_files):
+    """the ffmpeg command (without the output) that copies every stream of video but those in drop, in their
+    order, and adds the subtitle files [(path, format)] after them"""
+    keep = [s for s in info["streams"] if s["index"] not in drop]
+    second = any(s.get("codec_type") == "subtitle" for s in keep)
+    inputs = ["-i", video] + (["-i", video] if second else [])
+    maps = []
+    for s in keep:
+        maps += ["-map", f"{1 if second and s.get('codec_type') == 'subtitle' else 0}:{s['index']}"]
+    first = len(inputs) // 2
+    for n, (path, fmt) in enumerate(sub_files):
+        inputs += _sub_input(path, fmt)
+        maps += ["-map", str(first + n)]
+    return ["ffmpeg", "-v", "warning", "-nostdin", "-y"] + inputs + maps + MUX_ARGS
+
 def process(video, cfg, db, state_dir, **kw):
     """returns Result; raises Skip (nothing to do / not now) or RuntimeError (failed, library untouched).
     job_langs: only these languages; force: also what looks up to date; style_fp: the style settings' fingerprint
@@ -1332,18 +1353,13 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
     temp_files = []
     try:
         if drop and is_mkv:
-            inputs, maps = [], ["-map", "0"]
-            for i in drop:
-                maps += ["-map", f"-0:{i}"]
             last_end = 0.0
-            for n, b in enumerate(adds, 1):
-                inputs += _sub_input(b["backup"], (b["meta"] or {}).get("format", "srt"))
-                maps += ["-map", str(n)]
+            for b in adds:
                 cues = load_cues(b["backup"], cfg, tmpdir, b["lang"])
                 last_end = max([last_end] + [e for _, e, _ in cues])
             out = tmp_beside(video, ".dimmarr.tmp.mkv")
             temp_files.append(out)
-            cmd = ["ffmpeg", "-v", "warning", "-nostdin", "-y", "-i", video] + inputs + maps + MUX_ARGS
+            cmd = _remux_cmd(video, info, drop, [(b["backup"], (b["meta"] or {}).get("format", "srt")) for b in adds])
             first_new = sum(1 for x in emb if x["index"] not in drop)
             for k, b in enumerate(adds):
                 oi, meta = first_new + k, b["meta"] or {}
@@ -1501,18 +1517,14 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
         drop += [x["index"] for x in ours_by_lang.get(lang, [])]
     drop += [pl["emb_index"] for pl in plan if pl["extract_to"] or (pl["ow"] and pl["emb_index"] is not None)]
     subs = [x for x in emb if x["index"] not in drop]
-    inputs, maps = [], ["-map", "0"]
-    for i in drop:
-        maps += ["-map", f"-0:{i}"]
-    for n, pl in enumerate(plan, 1):
-        ext = pl["fmt"]
-        cp = os.path.join(tmpdir, f"col-{tid}-{pl['lang']}.{ext}")
+    sub_files = []
+    for pl in plan:
+        cp = os.path.join(tmpdir, f"col-{tid}-{pl['lang']}.{pl['fmt']}")
         _save(cp, pl["colored"]); temp_files.append(cp)
-        inputs += _sub_input(cp, ext)
-        maps += ["-map", str(n)]
+        sub_files.append((cp, pl["fmt"]))
     out = tmp_beside(video, ".dimmarr.tmp.mkv")
     temp_files.append(out)
-    cmd = ["ffmpeg", "-v", "warning", "-nostdin", "-y", "-i", video] + inputs + maps + MUX_ARGS
+    cmd = _remux_cmd(video, info, drop, sub_files)
     # subtitle output order: kept tracks (input order), then new ones (plan order)
     out_subs = [("old", x) for x in subs] + [("new", pl) for pl in plan]
     dimmed_langs = {x["lang"] for x in subs if x["ours"]} | langs_new

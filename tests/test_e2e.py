@@ -723,6 +723,33 @@ class Engine(unittest.TestCase):
         for t, near in places(v, new):
             self.assertLess(abs(near - t), 1.5, f"the dimmed line at {t} s is not stored near its moment")
 
+    def test_37_a_track_with_long_pauses_does_not_hold_the_new_one_back(self):
+        # a forced track with a line at the start and one near the end: ffmpeg used to keep reading the video while
+        # it waited for that track, and wrote every dimmed line after 1 s in one block next to the 18 s mark
+        forced = os.path.join(self.d, "forced.srt")
+        wr(forced, srt([("00:00:00,500", "00:00:00,900", "Kapı"), ("00:00:18,000", "00:00:19,000", "Son")]))
+        v = os.path.join(self.lib, "Show - S01E01.mkv")
+        sh("ffmpeg", "-v", "error", "-i", f"{SRC}/emb_es.mkv", "-i", forced, "-map", "0", "-map", "1", "-c", "copy",
+           "-c:s", "srt", "-metadata:s:s:1", "language=por", "-disposition:s:1", "forced", v)
+        shutil.copy(f"{SRC}/tr.srt", os.path.splitext(v)[0] + ".tr.srt")
+        self.assertTrue(self.run_(v).remuxed)
+        tracks = subs(v)
+        self.assertEqual([(tg(x)["language"], tg(x).get("dimmarr")) for x in tracks][:2], [("spa", None), ("por", None)],
+                         "tracks keep their order")
+        self.assertIn(("tur", "1"), [(tg(x)["language"], tg(x).get("dimmarr")) for x in tracks])
+        for x in tracks:
+            for t, near in places(v, x["index"]):
+                self.assertLess(abs(near - t), 1.5, f"track {x['index']}: the line at {t} s is stored near {near} s")
+        s, p = probe(f"{SRC}/emb_es.mkv"), probe(v)
+        self.assertEqual([x["codec_type"] for x in p["streams"]],
+                         [x["codec_type"] for x in s["streams"]] + ["subtitle"] * (len(tracks) - 1), "streams keep their order")
+        # taking the dimmed track out again goes the same way
+        E.undo(v, self.cfg, self.db, self.state)
+        self.assertEqual([tg(x)["language"] for x in subs(v)], ["spa", "por"], "only the originals are left")
+        for x in subs(v):
+            for t, near in places(v, x["index"]):
+                self.assertLess(abs(near - t), 1.5, f"after undo, track {x['index']}: {t} s stored near {near} s")
+
     def test_24_embedded_track_is_only_read_when_there_is_work(self):
         v = self.video("emb_es.mkv", tr=False)
         calls = []
