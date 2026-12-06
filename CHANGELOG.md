@@ -2,34 +2,41 @@
 
 ## 0.3.3
 
-Videos that 0.3.1 and earlier wrote with the dimmed track out of place are found and written again by themselves, once, after the update; System → Tasks → Repair Dimmed Tracks does it again whenever you like.
+- Added an automatic repair for videos affected by the issue fixed in 0.3.2
+- Runs once after the update
+- Run it again any time: System → Tasks → Repair Dimmed Tracks
 
 ## 0.3.2
 
-Fixed: in a video with a subtitle track that has long pauses (a forced track, say), the dimmed track could be stored far from its place in the file, and players showed no subtitles after the first minutes.
+- Fixed an issue where subtitles stopped showing after a few minutes
+- Happened in videos that also have a forced subtitle track
 
 ## 0.3.1
 
-Experimental: Plex can keep the people you share your server with on the original subtitle while you get the dimmed one.
-
-After a change to the Dimming settings, Dimmarr offers to update the subtitles it has already dimmed.
-
-Fixed: without a graphics card, the lines in the last seconds of a video could get the color of the scene before.
-
-The darkest and the brightest color are picked with sliders and are always grays; both show a live preview on a dark and a bright scene, and warn when they are too dark to read.
+- Added: people you share Plex with can keep the original subtitle (experimental)
+- Added: an offer to update dimmed subtitles after you change the Dimming settings
+- Changed: the darkest and brightest colors are now gray sliders with a live preview
+- Added: a warning when a color is too dark to read
+- Fixed an issue where the last lines of a video could get the wrong color without a graphics card
 
 ## 0.3.0
 
-Experimental: picture subtitles from Blu-ray discs (PGS) can now be dimmed too; it's off until you turn it on under Settings → Subtitles.
+- Added: dimming for Blu-ray picture subtitles (PGS) (experimental)
+- Off by default: turn it on under Settings → Subtitles
 
 ## 0.2.1
 
-Fixes films that came out all dark and subtitle tracks that could be damaged when a video was written again.
+- Fixed an issue where some movies came out all dark
+- Fixed an issue where a subtitle track could be damaged when a video was rewritten
 
 ## 0.2.0
 
-Adds Jellyfin and Emby, notifications, automatic Intel and AMD graphics, faster measuring without a graphics card, and movie and episode names in the queue.
+- Added Jellyfin and Emby support
+- Added notifications
+- Added automatic Intel and AMD graphics support
+- Faster measuring without a graphics card
+- Movie and episode names in the queue
 
 ## 0.1.0
 
-The first release.
+- First release
