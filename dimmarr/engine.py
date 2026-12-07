@@ -1027,10 +1027,12 @@ def _sub_input(path, fmt):
 # line. The added lines then land in one block far after their time, and a player that reads the file in order
 # shows none of them. So the video's own subtitle tracks are read from a second opening of the same file, which
 # runs ahead on its own and never holds anything back; picture and sound come from the first.
-def _remux_cmd(video, info, drop, sub_files):
+def _remux_cmd(video, info, drop, sub_files, pictures=()):
     """the ffmpeg command (without the output) that copies every stream of video but those in drop, in their
-    order, and adds the subtitle files [(path, format)] after them"""
-    keep = [s for s in info["streams"] if s["index"] not in drop]
+    order, and adds the subtitle files [(path, format)] after them, and the pictures [(stream, file)] of
+    _read_pictures in place of those streams, as attachments"""
+    skip = set(drop) | {s["index"] for s, _ in pictures}
+    keep = [s for s in info["streams"] if s["index"] not in skip]
     second = any(s.get("codec_type") == "subtitle" for s in keep)
     inputs = ["-i", video] + (["-i", video] if second else [])
     maps = []
@@ -1040,7 +1042,81 @@ def _remux_cmd(video, info, drop, sub_files):
     for n, (path, fmt) in enumerate(sub_files):
         inputs += _sub_input(path, fmt)
         maps += ["-map", str(first + n)]
+    for n, (s, path) in enumerate(pictures):
+        o, t = len(keep) + len(sub_files) + n, tags(s)        # attachments come after the streams
+        mime = t.get("mimetype") or PICTURE_TYPES.get(s.get("codec_name"), "image/" + str(s.get("codec_name")))
+        maps += ["-attach", path, f"-metadata:s:{o}", f"mimetype={mime}",
+                 f"-metadata:s:{o}", "filename=" + (t.get("filename") or "cover." + mime.split("/")[-1])]
+        if t.get("title"):
+            maps += [f"-metadata:s:{o}", "title=" + t["title"]]
     return ["ffmpeg", "-v", "warning", "-nostdin", "-y"] + inputs + maps + MUX_ARGS
+
+# A cover attached to a video is shown by ffmpeg as a picture "track" with one frame at the start. Copied like a
+# track it stays behind for good: ffmpeg read the whole video before any subtitle file added to it, every line of
+# those (and of the video's own tracks) ended up at the end of the file, and the cover came out a picture track
+# instead of an attachment. So covers are read out first and attached to the new video again.
+PICTURE_TYPES = {"mjpeg": "image/jpeg", "png": "image/png", "bmp": "image/bmp", "webp": "image/webp"}
+
+def _pictures(info):
+    """the attached pictures of a video: attachments ffmpeg shows as picture tracks, and the picture tracks
+    Dimmarr 0.3.4 and earlier made of them (they kept the attachment's file name and type)"""
+    return [s for s in info["streams"] if s.get("codec_type") == "video" and
+            (s.get("disposition", {}).get("attached_pic") or tags(s).get("mimetype", "").startswith("image/"))]
+
+PICTURE_MAGIC = {"mjpeg": b"\xff\xd8", "png": b"\x89PNG", "bmp": b"BM", "webp": b"RIFF"}
+
+def _read_pictures(video, info, tmpdir, temp_files):
+    """[(stream, file)]: every attached picture of an MKV, as a file. Read from the MKV's attachments, or from the
+    first frame of a picture track, without going through the video; ffmpeg reads the rest (it goes through the
+    whole video for them)."""
+    pics = _pictures(info)
+    if not pics:
+        return []
+    files = [os.path.join(tmpdir, f"pic-{threading.get_ident()}-{s['index']}") for s in pics]
+    temp_files += files
+    try:
+        atts = mkv.attachments(video)
+    except (OSError, ValueError, EOFError):
+        atts = []
+    slow = []
+    for s, path in zip(pics, files):
+        t, where = tags(s), None
+        try:
+            if s.get("disposition", {}).get("attached_pic"):
+                a = next((a for a in atts if (a[0], a[1]) == (t.get("filename", ""), t.get("mimetype", ""))), None)
+                if a:
+                    atts.remove(a)
+                    where = a[2:]
+            else:
+                where = mkv.first_frame(video, s["index"])
+        except (OSError, ValueError, EOFError):
+            pass
+        data = b""
+        if where:
+            with open(video, "rb") as f:
+                f.seek(where[0]); data = f.read(where[1])
+        if data and data.startswith(PICTURE_MAGIC.get(s.get("codec_name"), b"")):
+            spit(path, data, "wb")
+        else:
+            slow.append((s, path))
+    if slow:
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", video]
+        for s, path in slow:
+            cmd += ["-map", f"0:{s['index']}", "-c", "copy", "-frames:v", "1", "-f", "image2", "-update", "1", path]
+        r = run(cmd, timeout=3600)
+        if r.returncode or not all(os.path.exists(f) and os.path.getsize(f) for _, f in slow):
+            raise RuntimeError("could not read the video's cover: " + r.stderr.strip()[-200:])
+    return list(zip(pics, files))
+
+def _in_place(path):
+    """a written MKV must store every subtitle line near its moment, or players stop showing them: else the
+    remux failed (the video in the library is left as it is)"""
+    try:
+        lags = mkv.subtitle_lags(path)
+    except (OSError, ValueError):
+        return
+    if lags and max(lags) > MISPLACED_SECONDS:
+        raise RuntimeError(f"verify: a subtitle track would be stored {max(lags):.0f} s behind its moments")
 
 MISPLACED_SECONDS = 2.0      # a track in place is within half a second; 0.3.1 and earlier left some minutes behind
 
@@ -1400,7 +1476,8 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
                 last_end = max([last_end] + [e for _, e, _ in cues])
             out = tmp_beside(video, ".dimmarr.tmp.mkv")
             temp_files.append(out)
-            cmd = _remux_cmd(video, info, drop, [(b["backup"], (b["meta"] or {}).get("format", "srt")) for b in adds])
+            cmd = _remux_cmd(video, info, drop, [(b["backup"], (b["meta"] or {}).get("format", "srt")) for b in adds],
+                             _read_pictures(video, info, tmpdir, temp_files))
             first_new = sum(1 for x in emb if x["index"] not in drop)
             for k, b in enumerate(adds):
                 oi, meta = first_new + k, b["meta"] or {}
@@ -1411,6 +1488,7 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
             cmd.append(out)
             _mux(cmd)
             verify(info, probe(out), len(drop), len(adds), last_end)
+            _in_place(out)
             if sig(video) != vsig0:
                 raise RuntimeError("video changed during processing")
             _own(out, st, st.st_mode & 0o7777)
@@ -1565,7 +1643,7 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
         sub_files.append((cp, pl["fmt"]))
     out = tmp_beside(video, ".dimmarr.tmp.mkv")
     temp_files.append(out)
-    cmd = _remux_cmd(video, info, drop, sub_files)
+    cmd = _remux_cmd(video, info, drop, sub_files, _read_pictures(video, info, tmpdir, temp_files))
     # subtitle output order: kept tracks (input order), then new ones (plan order)
     out_subs = [("old", x) for x in subs] + [("new", pl) for pl in plan]
     dimmed_langs = {x["lang"] for x in subs if x["ours"]} | langs_new
@@ -1602,6 +1680,7 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
     _mux(cmd)
     last_end = max(pl["stats"]["last_end"] for pl in plan)
     verify(info, probe(out), len(drop), len(plan), last_end)
+    _in_place(out)
     if sig(video) != vsig0:
         raise RuntimeError("video changed during processing")
     for pl in plan:                       # originals go next to the video only once the new MKV is good

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5
+
+- Fixed an issue where subtitles stopped showing in videos with a cover picture
+- A video's cover now stays a cover when the video is written again
+- Affected videos are repaired automatically after the update
+
 ## 0.3.4
 
 - Fixed an issue where some subtitle lines went missing or were merged together

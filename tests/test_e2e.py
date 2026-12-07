@@ -3,7 +3,7 @@ A 20 s clip: black for 10 s, white for 10 s; one subtitle line in each half."""
 import http.cookiejar, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from dimmarr import config as C, engine as E, mkv as M, pgs as P, web as W
-from dimmarr.app import App
+from dimmarr.app import App, PLACEMENT_CHECK
 from dimmarr.db import DB
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -794,11 +794,15 @@ class Engine(unittest.TestCase):
             app.repair()
             self.assertEqual([(j["path"], j["langs"], j["force"], j["source"]) for j in app.db.queue_list()],
                              [(v, ["tr"], True, "repair")])
-            self.assertTrue(app.db.kv_get("placementChecked"))
+            self.assertEqual(app.db.kv_get("placementChecked"), PLACEMENT_CHECK)
             # once checked, the run after the next update leaves it to the new checks; a run by hand checks again
             app.db.x("delete from queue")
             app.repair(full=False)
             self.assertEqual(app.db.queue_list(), [])
+            app.db.kv_set("placementChecked", True)               # checked by 0.3.3 / 0.3.4: looks again
+            app.repair(full=False)
+            self.assertEqual([j["path"] for j in app.db.queue_list()], [v])
+            app.db.x("delete from queue")
             app.repair()
             self.assertEqual([j["path"] for j in app.db.queue_list()], [v])
         finally:
@@ -857,6 +861,60 @@ class Engine(unittest.TestCase):
             self.assertTrue(app.db.kv_get("srtChecked"))
         finally:
             app.db.c.close()
+
+    def cover(self, v):
+        """[(filename, mimetype, bytes)] of the pictures attached to v (a cover, say)"""
+        out = []
+        for s_ in probe(v)["streams"]:
+            if s_.get("disposition", {}).get("attached_pic") or tg(s_).get("mimetype", "").startswith("image/"):
+                pic = os.path.join(self.d, "pic.out")
+                sh("ffmpeg", "-v", "error", "-y", "-i", v, "-map", f"0:{s_['index']}", "-c", "copy", "-frames:v", "1",
+                   "-f", "image2", "-update", "1", pic)
+                with open(pic, "rb") as f:
+                    out.append((tg(s_).get("filename"), tg(s_).get("mimetype"), bool(s_["disposition"]["attached_pic"]), f.read()))
+        return out
+
+    def test_41_a_cover_picture_does_not_hold_the_tracks_back(self):
+        # a cover attached to the video is a picture "track" with one frame: ffmpeg kept reading the video while it
+        # waited for that track's next frame, and wrote every subtitle line at the end of the file
+        jpg = os.path.join(self.d, "cover.jpg")
+        sh("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1", jpg)
+        with open(jpg, "rb") as f:
+            want = [("cover.jpg", "image/jpeg", True, f.read())]
+        v = self.sparse_video()
+        with_cover = os.path.join(self.d, "with_cover.mkv")
+        sh("ffmpeg", "-v", "error", "-i", v, "-map", "0", "-c", "copy", "-attach", jpg,
+           "-metadata:s:t:0", "mimetype=image/jpeg", "-metadata:s:t:0", "filename=cover.jpg", with_cover)
+        os.replace(with_cover, v)
+        self.assertEqual(self.cover(v), want)
+        self.assertLess(max(M.subtitle_lags(v)), 1)
+        calls, orig = [], E.run
+        E.run = lambda cmd, **kw: (calls.append(cmd), orig(cmd, **kw))[1]
+        self.addCleanup(setattr, E, "run", orig)
+        self.assertTrue(self.run_(v).remuxed)
+        self.assertLess(max(M.subtitle_lags(v)), 1, "every track stays in place")
+        self.assertEqual(self.cover(v), want, "the cover stays the same attached picture")
+        # 0.3.4 wrote such a video with the cover turned into a picture track and every line at the end
+        broken = os.path.join(self.d, "broken.mkv")
+        x = [s_ for s_ in subs(v) if tg(s_).get("dimmarr")][0]
+        ours = os.path.join(self.d, "ours.srt")
+        sh("ffmpeg", "-v", "error", "-y", "-i", v, "-map", f"0:{x['index']}", "-c", "copy", ours)
+        sh("ffmpeg", "-v", "error", "-y", "-i", v, "-i", ours, "-map", "0", "-map", f"-0:{x['index']}", "-map", "1",
+           "-c", "copy", "-copyts", f"-metadata:s:s:{len(subs(v)) - 1}", "language=tur",
+           f"-metadata:s:s:{len(subs(v)) - 1}", "DIMMARR=1", broken)
+        os.replace(broken, v)
+        self.assertEqual([c[2] for c in self.cover(v)], [False], "a picture track now")
+        self.assertGreater(M.subtitle_lags(v)[-1], E.MISPLACED_SECONDS)
+        self.assertEqual(E.misplaced(v, E.probe(v), self.cfg), {"tr"})
+        self.assertTrue(self.run_(v, force=True).remuxed)
+        self.assertLess(max(M.subtitle_lags(v)), 1)
+        self.assertEqual(self.cover(v), want, "an attached picture again")
+        # taking the dimmed track out goes the same way
+        E.undo(v, self.cfg, self.db, self.state)
+        self.assertEqual([tg(s_).get("dimmarr") for s_ in subs(v)], [None, None])
+        self.assertLess(max(M.subtitle_lags(v)), 1)
+        self.assertEqual(self.cover(v), want)
+        self.assertEqual([c for c in calls if "image2" in c], [], "covers are read without going through the video")
 
     def test_24_embedded_track_is_only_read_when_there_is_work(self):
         v = self.video("emb_es.mkv", tr=False)

@@ -15,6 +15,7 @@ plog = logging.getLogger("dimmarr.plex")
 PRIO_NEW = 1        # downloads (Bazarr / Sonarr / Radarr / manual "process now")
 PRIO_UNDO = 2       # "Undo Dimming" (after any processing of the same file that was asked for first)
 PRIO_SCAN = 5       # found by the library scan
+PLACEMENT_CHECK = 2  # Repair Dimmed Tracks looks for tracks out of place again when this is newer than the last look
 PRIO_MASS_UNDO = 8  # Mass Apply → Undo (its own entries: never merged with processing requests)
 PRIO_MASS = 9       # Mass Apply
 BACKUP_GRACE_DAYS = 14   # backups of a video that vanished without a Sonarr/Radarr delete event
@@ -84,7 +85,7 @@ class App:
         self._task("Test Connections", lambda: 900, self.test_all_connections, first_delay=3)
         # once after the update that fixed it, and from then on only when started by hand
         self._task("Repair Dimmed Tracks",
-                   lambda: 0 if self.db.kv_get("placementChecked") and self.db.kv_get("srtChecked") else 86400,
+                   lambda: 0 if self.db.kv_get("placementChecked") == PLACEMENT_CHECK and self.db.kv_get("srtChecked") else 86400,
                    lambda: self.repair(full=self.tasks["Repair Dimmed Tracks"]["manual"]), first_delay=300)
 
     def _on_settings(self, changed):
@@ -1169,12 +1170,13 @@ class App:
                 self.notify("update", f"Dimmarr {latest} is out (you have {__version__}).")
 
     def repair(self, full=True):
-        """Dimmed subtitles made by Dimmarr 0.3.3 and earlier that need writing again are found and queued:
-        an MKV track stored minutes behind its moments (see engine._remux_cmd), which players stopped showing after a
-        while, and a dimmed file made from an SRT those versions read wrong (see engine.loose_srt). Run by itself
-        after an update, it only does the checks it has not done yet; full: all of them (run by hand)."""
+        """Dimmed subtitles made by older versions that need writing again are found and queued: an MKV track
+        stored minutes behind its moments (see engine._remux_cmd; 0.3.4 and earlier did it to videos with a cover),
+        which players stopped showing after a while, and a dimmed file made from an SRT 0.3.3 and earlier read wrong
+        (see engine.loose_srt). Run by itself after an update, it only does the checks it has not done yet; full:
+        all of them (run by hand)."""
         log = logging.getLogger("dimmarr.tasks")
-        placement = full or not self.db.kv_get("placementChecked")
+        placement = full or self.db.kv_get("placementChecked") != PLACEMENT_CHECK
         srt = full or not self.db.kv_get("srtChecked")
         checked = n = 0
         for path in self.db.dimmed_paths():
@@ -1196,7 +1198,7 @@ class App:
                 continue
             if langs and self.enqueue(path, "repair", PRIO_SCAN, sorted(langs), True):
                 n += 1
-        self.db.kv_set("placementChecked", True)
+        self.db.kv_set("placementChecked", PLACEMENT_CHECK)
         self.db.kv_set("srtChecked", True)
         log.info("Repair Dimmed Tracks: %d videos checked, %d queued to be written again", checked, n)
 
