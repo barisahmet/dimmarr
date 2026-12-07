@@ -322,6 +322,14 @@ class ReviewFixes(unittest.TestCase):
         self.assertFalse(E.publish_new(a, t)); self.assertEqual(rd(t), "bazarr")
         os.remove(t)
         self.assertTrue(E.publish_new(a, t)); self.assertEqual(rd(t), "new"); self.assertFalse(os.path.exists(a))
+    def test_a_downloaded_subtitle_never_replaces_a_file(self):
+        v = os.path.join(self.d, "Movie.mkv"); wr(v, "video")
+        os.chmod(v, 0o640)
+        t = E.add_sidecar(v, "Movie.tr.srt", b"1\n00:00:01,000 --> 00:00:02,000\nSatir\n")
+        self.assertEqual(t, os.path.join(self.d, "Movie.tr.srt")); self.assertEqual(oct(os.stat(t).st_mode & 0o777), oct(0o640))
+        self.assertIsNone(E.add_sidecar(v, "Movie.tr.srt", b"other")); self.assertIn("Satir", rd(t))
+        self.assertEqual(sorted(os.listdir(self.d)), ["Movie.mkv", "Movie.tr.srt"], "no temporary file left")
+        self.assertEqual(E._sidecar(self.d, "Movie.tr.sdh.srt", "Movie", cfg())["hi"], True)
     def test_tmp_beside_is_exclusive(self):
         v = os.path.join(self.d, "Movie.mkv"); wr(v, "video")
         t1, t2 = E.tmp_beside(v, ".dimmarr.tmp"), E.tmp_beside(v, ".dimmarr.tmp")
@@ -753,6 +761,27 @@ class Connections(unittest.TestCase):
             self.assertEqual(bz.subtitle_folders(), want)
         s_ = Arr("sonarr", {"url": "http://x", "apiKey": "k", "pathMappings": []})
         self.assertEqual(s_.deleted_from_webhook({"eventType": "SeriesDelete", "series": {"path": "/tv/S"}}), ([], ["/tv/S"]))
+
+    def test_subtitles_downloaded_in_plex(self):
+        dl = {"id": "7", "key": "/library/streams/7", "streamType": "3", "languageCode": "tur", "format": "srt",
+              "providerTitle": "OpenSubtitles", "sourceKey": "/library/streams/1"}
+        self.assertTrue(I.Plex.is_download(dl))
+        self.assertFalse(I.Plex.is_download(dict(dl, file="/m/X/X.tr.srt")), "a file next to the video")
+        self.assertFalse(I.Plex.is_download({"id": "3", "streamType": "3", "index": "2", "languageCode": "tur"}), "a track")
+        self.assertFalse(I.Plex.is_download({"id": "5", "key": "/library/streams/5", "streamType": "3", "languageCode": "tur"}),
+                         "a file Plex does not name (older versions): not a download")
+        self.assertFalse(I.Plex.is_download(dict(dl, streamType="2")), "audio")
+        p = I.Plex({"url": "http://x", "token": "t", "pathMappings": []})
+        asked = []
+        def req(method, path, token=None, **kw):
+            asked.append(path)
+            return I.ElementTree.fromstring('<MediaContainer><Video ratingKey="1"><Media><Part file="/m/A.mkv">'
+                                          '<Stream id="7" key="/library/streams/7" streamType="3" providerTitle="OpenSubtitles"/>'
+                                          '<Stream id="8" streamType="3" index="3"/></Part></Media></Video></MediaContainer>')
+        p.req = req
+        self.assertEqual(p.downloads(["1", "2", "3", None], batch=2), [("1", "/m/A.mkv", {"id": "7", "key": "/library/streams/7",
+                         "streamType": "3", "providerTitle": "OpenSubtitles"})] * 2)
+        self.assertEqual(asked, ["/library/metadata/1,2", "/library/metadata/3"], "many videos in one request")
 
 class MediaServers(unittest.TestCase):
     """Jellyfin and Emby: the calls were tried against real servers (Jellyfin 12.4, Emby 4.10); this pins them down"""

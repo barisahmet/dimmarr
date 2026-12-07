@@ -340,6 +340,14 @@ DOCS = {
     "plex.refresh": ("Tell Plex when a file changed.",
         "Plex then looks at just that movie or episode, so the dimmed subtitle shows up right away instead of "
         "after the next library scan."),
+    "plex.downloads": ("Dim the subtitles you download in Plex itself.",
+        "When you search for a subtitle in Plex (in the player, or under ⋯ → Search for Subtitles), Plex keeps it "
+        "in its own folder, where Dimmarr can't see it. With this on, Dimmarr asks Plex for it, saves it next to "
+        "the video the way Bazarr would (Movie.tr.srt), and dims it.\n\n"
+        "Only in the languages Dimmarr dims by itself, and only where the video has no subtitle of that language yet. "
+        "Dimmarr looks at what you're watching every two minutes and at the whole library every six hours. "
+        "Nothing is added next to a video while it's being watched: that happens right after you stop.\n\n"
+        "Plex then lists the subtitle twice: its own copy and the file."),
     "plex.select": ("Switch your subtitle in Plex to the dimmed one.",
         "Plex remembers the subtitle you picked for each movie and show, so a new dimmed subtitle wouldn't be "
         "used by itself. Dimmarr can switch it for you, for the account the token belongs to. It only does that "

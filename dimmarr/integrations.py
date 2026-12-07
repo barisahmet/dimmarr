@@ -467,6 +467,48 @@ class Plex:
             return lang
         return None
 
+    def videos(self):
+        """the ratingKeys of every movie and episode"""
+        keys, done = [], set()
+        for s in self.sections():
+            t = {"show": 4, "movie": 1}.get(s["type"])
+            if t and s["key"] not in done:
+                done.add(s["key"])
+                x = self.req("GET", f"/library/sections/{s['key']}/all", type=t)
+                keys += [v.get("ratingKey") for v in x.findall("Video")] if x is not None else []
+        return keys
+
+    def playing_videos(self):
+        """the ratingKeys of what is being watched right now"""
+        x = self.req("GET", "/status/sessions")
+        return [v.get("ratingKey") for v in x.findall("Video")] if x is not None else []
+
+    @staticmethod
+    def is_download(s):
+        """a subtitle Plex found itself (OpenSubtitles, from Plex Web or the player): it is kept in Plex's own
+        folder, not next to the video, so nothing but Plex can read it. A subtitle file next to the video names
+        its file, a track in the video its index; a download names the place it came from."""
+        return s.get("streamType", "3") == "3" and bool(s.get("key")) and not s.get("file") and \
+            not s.get("index") and bool(s.get("providerTitle") or s.get("sourceKey"))
+
+    def downloads(self, keys, batch=100):
+        """[(ratingKey, Plex's path of the video, the downloaded subtitle stream)] for these ratingKeys"""
+        out, keys = [], [k for k in keys if k]
+        for i in range(0, len(keys), batch):
+            x = self.req("GET", "/library/metadata/" + ",".join(keys[i:i + batch]))
+            for v in x.findall("Video") if x is not None else ():
+                for part in v.iter("Part"):
+                    out += [(v.get("ratingKey"), part.get("file"), s.attrib)
+                            for s in part.findall("Stream") if self.is_download(s.attrib)]
+        return out
+
+    def fetch(self, key, limit=20 << 20):
+        b = http("GET", f"{self.base}{key}", {"X-Plex-Token": self.c["token"]}, raw=True,
+                 verify=self.c.get("verifySsl", True), timeout=60)
+        if not b or len(b) > limit:
+            raise RuntimeError(f"Plex sent {len(b or b'')} bytes for {key}")
+        return b
+
     def busy(self):
         x = self.req("GET", "/activities")
         return any(a.get("type", "").startswith(("media.", "library.")) for a in x.findall("Activity"))

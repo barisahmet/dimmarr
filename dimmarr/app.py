@@ -4,7 +4,7 @@ import fcntl, json, logging, os, platform, re, shutil, subprocess, sys, threadin
 from . import __version__, engine, languages as L, logs
 from .config import Config
 from .db import DB
-from .integrations import Arr, Bazarr, MediaServer, Notifier, Plex, friendly
+from .integrations import Arr, Bazarr, MediaServer, Notifier, Plex, friendly, map_path
 
 log = logging.getLogger("dimmarr.app")
 qlog = logging.getLogger("dimmarr.queue")
@@ -20,6 +20,7 @@ PRIO_MASS_UNDO = 8  # Mass Apply → Undo (its own entries: never merged with pr
 PRIO_MASS = 9       # Mass Apply
 BACKUP_GRACE_DAYS = 14   # backups of a video that vanished without a Sonarr/Radarr delete event
 DEFER_SECONDS = 600
+PLEX_SWEEP_SECONDS = 6 * 3600   # how often every video in Plex is looked at for subtitles Plex downloaded
 
 class App:
     def __init__(self, config_dir):
@@ -79,6 +80,9 @@ class App:
         self._task("Library Scan", lambda: self.cfg["scanInterval"] * 60, self.scan, first_delay=20)
         self._task("Bazarr Check", lambda: self.cfg.conn("bazarr")["pollSeconds"], self.poll_bazarr, first_delay=10,
                    enabled=lambda: self.cfg.conn("bazarr")["enabled"])
+        self._task("Plex Subtitle Check", lambda: 120,
+                   lambda: self.poll_plex(full=self.tasks["Plex Subtitle Check"]["manual"]), first_delay=40,
+                   enabled=lambda: bool(self.enabled("plex")) and self.cfg.conn("plex")["downloads"])
         self._task("Housekeeping", lambda: 86400, self.housekeeping, first_delay=60)
         self._task("Check for Updates", lambda: 86400, self.check_update, first_delay=120,
                    enabled=lambda: self.cfg["updateCheck"])
@@ -891,6 +895,67 @@ class App:
             [k for k in self.db.kv_get("bazarrSeen", []) if k not in {x["key"] for x in events}]
         self.db.kv_set("bazarrSeen", keep[:1000])
         self.db.kv_set("bazarrRetry", {k: v for k, v in retry.items() if k in {x["key"] for x in events}})
+
+    def poll_plex(self, full=False):
+        """subtitles downloaded in Plex itself live in Plex's own folder: save each one next to its video, the way
+        Bazarr would, and dim it. What is being watched is looked at every time, the whole library now and then."""
+        p = self.plex()
+        if not p or not self.cfg.conn("plex")["downloads"]:
+            return
+        sweep = full or time.time() - self.db.kv_get("plexSweep", 0) >= PLEX_SWEEP_SECONDS
+        waiting = self.db.kv_get("plexWaiting", [])      # downloads for videos that were being watched
+        try:
+            keys = p.videos() if sweep else list(dict.fromkeys(p.playing_videos() + waiting))
+            found = p.downloads(keys) if keys else []
+        except Exception as e:
+            plog.warning("Subtitles downloaded in Plex: %s", friendly(e))
+            return
+        if sweep:
+            self.db.kv_set("plexSweep", time.time())
+        cfg = dict(self.cfg.data)
+        cfg["subtitleFolders"] = self.subtitle_folders()
+        seen = self.db.kv_get("plexSeen", [])
+        saved, waiting = 0, []
+        for key, plex_file, s in found:
+            if s.get("id") in seen:
+                continue
+            video = map_path(plex_file, p.c["pathMappings"])
+            lang = L.normalize(s.get("languageCode"))
+            forced = s.get("forced") == "1"
+            if not lang or not engine.wanted(lang, cfg, None) or (forced and cfg["skipForced"]):
+                continue
+            known = self.db.file(video)
+            if not known or not self.in_library(video) or not os.path.exists(video):
+                continue                   # not in the library (yet): the next look tries again
+            if lang in known["langs"] or any(x["lang"] == lang and not x["ours"] for x in engine.sidecars(video, cfg)):
+                continue                   # the video has a subtitle of its own in that language: that one is dimmed
+            if video in self.playing():
+                waiting.append(key)        # nothing new next to a video while it's watched: right after it
+                continue
+            fmt = (s.get("format") or s.get("codec") or "").lower()
+            if "." + fmt not in engine.SUB_EXTS:
+                plog.info("Plex downloaded a %s subtitle Dimmarr can't dim (%s): %s", L.name(lang), fmt or "?", video)
+                seen.append(s.get("id"))
+                continue
+            name = "%s.%s%s%s.%s" % (os.path.splitext(os.path.basename(video))[0], lang,
+                                      ".sdh" if s.get("hearingImpaired") == "1" else "", ".forced" if forced else "", fmt)
+            try:
+                path = engine.add_sidecar(video, name, p.fetch(s["key"]))
+            except Exception as e:
+                plog.warning("Could not save the %s subtitle Plex downloaded for %s: %s", L.name(lang), video, friendly(e))
+                waiting.append(key)        # tried again at the next look
+                continue
+            seen.append(s.get("id"))
+            if not path:
+                plog.info("Not saving the %s subtitle Plex downloaded: %s is already there", L.name(lang), name)
+                continue
+            plog.info("Saved the %s subtitle Plex downloaded: %s", L.name(lang), path)
+            saved += 1
+            self.enqueue(video, "plex", PRIO_NEW, None, True)
+        self.db.kv_set("plexSeen", seen[-2000:])
+        self.db.kv_set("plexWaiting", list(dict.fromkeys(waiting))[:200])
+        if sweep:
+            plog.info("Subtitles downloaded in Plex: %d videos looked at, %d new subtitle(s) saved", len(keys), saved)
 
     # ------------------------------------------------------------ library (for the UI)
     def _library_items(self, kind):

@@ -1458,6 +1458,76 @@ class Service(unittest.TestCase):
             self.app.connection, self.app.enabled = keep[0], keep[1]
             self.app._items.pop("series", None); self.app._episodes.clear()
 
+    def test_z15_a_subtitle_downloaded_in_plex_is_dimmed(self):
+        from xml.etree import ElementTree
+        from dimmarr.integrations import Plex
+        d = os.path.join(self.lib, "Show P", "Season 1")
+        os.makedirs(d)
+        p = os.path.join(d, "Show P - S01E01.mkv")
+        shutil.copy(f"{SRC}/emb_es.mkv", p)
+        old = time.time() - 86400
+        os.utime(p, (old, old))
+        a = os.path.join(self.lib, "Show A", "Season 1", "Show A - S01E01.mkv")
+        a_srt = os.path.join(self.lib, "Show A", "Season 1", "Show A - S01E01.tr.srt")
+        before_a = rd(a_srt)
+        plex = Plex({"url": "http://plex", "token": "t", "pathMappings": [{"remote": "/tv", "local": self.lib}]})
+        def video(key, path, *streams):
+            return f'<Video ratingKey="{key}"><Media><Part file="/tv/{path}">' + "".join(
+                '<Stream ' + " ".join(f'{k}="{v}"' for k, v in s.items()) + '/>' for s in streams) + '</Part></Media></Video>'
+        dl = lambda id, lang, **kw: dict(id=id, key=f"/library/streams/{id}", streamType=3, languageCode=lang, format="srt",
+                                         providerTitle="OpenSubtitles", sourceKey="/library/streams/9", transient=1, **kw)
+        lib = {"1": video("1", "Show P/Season 1/Show P - S01E01.mkv",
+                          dict(id=10, streamType=3, index=2, languageCode="spa", codec="srt"),
+                          dl(11, "tur", selected=1), dl(12, "fra")),
+               "2": video("2", "Show A/Season 1/Show A - S01E01.mkv", dl(13, "tur")),       # has its own Turkish
+               "3": video("3", "Show B/Season 1/Show B - S01E01.mkv",                       # an older Plex: a file
+                          dict(id=14, key="/library/streams/14", streamType=3, languageCode="tur", format="srt"))}
+        asked = []
+        def req(method, path, token=None, **kw):
+            keys = path.rsplit("/", 1)[1].split(",")
+            return ElementTree.fromstring("<MediaContainer>" + "".join(lib[k] for k in keys if k in lib) + "</MediaContainer>")
+        plex.req = req
+        plex.videos = lambda: ["1", "2", "3"]
+        watching = ["1"]
+        plex.playing_videos = lambda: asked.append("playing") or watching[:]
+        plex.fetch = lambda key: asked.append(key) or TR.encode("utf-8")
+        langs = (self.app.cfg.data["languageMode"], self.app.cfg.data["preferredLanguages"])
+        self.app.cfg.data.update(languageMode="preferred", preferredLanguages=["tr"])
+        self.app.plex = lambda: plex
+        self.app.playing = lambda: {p}
+        try:
+            self.app.scan()
+            self.app.db.kv_set("plexSweep", 0)
+            self.app.poll_plex()
+            saved = os.path.join(d, "Show P - S01E01.tr.srt")
+            self.assertFalse(os.path.exists(saved), "nothing new next to a video that is being watched")
+            self.assertEqual(asked, [])
+            watching.clear()
+            self.app.playing = lambda: set()
+            self.app.poll_plex()
+            self.assertEqual(asked, ["playing", "/library/streams/11"], "right after it, without waiting for the next sweep")
+            asked.remove("playing")
+            self.assertEqual(rd(saved), TR, "saved next to the video, under the name Bazarr would give it")
+            self.assertEqual(asked, ["/library/streams/11"], "only Turkish (French isn't dimmed), only where it's missing")
+            self.assertEqual(rd(a_srt), before_a)
+            self.assertTrue(self.wait(lambda: any(tg(s).get("dimmarr") and tg(s).get("language") == "tur" for s in subs(p))),
+                            "dimmed like any other subtitle")
+            self.assertTrue(self.wait(lambda: self.app.db.queue_count() == 0 and not any(
+                v.get("job") for v in self.app.running.values())))
+            asked.clear()
+            watching.append("1")
+            self.app.poll_plex()
+            self.assertEqual(asked, ["playing"], "between two looks at the whole library: only what is being watched")
+            self.app.poll_plex(full=True)
+            self.assertEqual(asked, ["playing"], "a subtitle is fetched once")
+            def down(): raise urllib.error.URLError("refused")
+            plex.videos = down
+            self.app.poll_plex(full=True)                  # Plex can't be reached: a warning, nothing else
+        finally:
+            del self.app.plex, self.app.playing
+            self.app.cfg.data.update(languageMode=langs[0], preferredLanguages=langs[1])
+            shutil.rmtree(os.path.join(self.lib, "Show P"))
+
     def test_z8_folder_picker(self):
         st, d = self.call("GET", "/api/v1/filesystem?path=" + urllib.parse.quote(self.lib))
         self.assertEqual(st, 200); self.assertEqual(d["path"], self.lib)

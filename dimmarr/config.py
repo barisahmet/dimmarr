@@ -150,6 +150,7 @@ CONNECTIONS = {
     "plex": {"title": "Plex", "fields": _connection(
         "http://localhost:32400", S("token", "text", "Token", ""),
         S("refresh", "bool", "Refresh Plex", True),
+        S("downloads", "bool", "Dim Subtitles Downloaded in Plex", True),
         S("select", "select", "Select the Dimmed Subtitle", "auto",
           options=[["auto", "Automatically"], ["same_language", "Only if I had that language selected"],
                    ["never", "Never"]]),

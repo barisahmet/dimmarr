@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6
+
+- Added: subtitles you download in Plex are dimmed too
+- Dimmarr saves them next to the video, the way Bazarr does
+- Turn it off under Settings → Connections → Plex
+
 ## 0.3.5
 
 - Fixed an issue where subtitles stopped showing in videos with a cover picture

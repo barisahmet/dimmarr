@@ -1605,6 +1605,22 @@ def publish_new(src, target):
     os.unlink(src)
     return True
 
+def add_sidecar(video, name, data):
+    """a new subtitle file next to video, owned like the video. Never replaces a file: None when one by that name
+    is already there."""
+    target = os.path.join(os.path.dirname(video), name)
+    if os.path.lexists(target):
+        return None
+    st = os.stat(video)
+    tmp = tmp_beside(target, ".dimmarr.tmp")
+    try:
+        _save(tmp, data)
+        _own(tmp, st, st.st_mode & 0o666)
+        return target if publish_new(tmp, target) else None
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
 def commit(out, video, vsig0):
     """replace video with out - but never a file other than the one that was read and verified
     (e.g. a Radarr upgrade that lands in the same second)"""

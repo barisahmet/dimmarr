@@ -25,7 +25,7 @@ every subtitle Bazarr downloads later, gets dimmed by itself. For the library yo
 - **Any language.** Dimmarr dims whatever language Bazarr or the release brings. If you'd rather, only your own
   languages.
 - **Subtitles from anywhere.** Files next to the video, in a `Subs` folder, or wherever Bazarr puts them. Text
-  tracks inside the video work too.
+  tracks inside the video work too, and so do subtitles you download in Plex.
 - **Your player stays in charge.** The result is a normal SRT with a color and bold, nothing else. The font and
   the size still come from Plex, Kodi, or whatever you watch on.
 - **Your video is safe.** Out of the box, Dimmarr writes a small subtitle file next to the video and doesn't touch
@@ -124,7 +124,8 @@ It takes about five minutes.
 2. **Connect Bazarr.** URL and API key again. From then on, every subtitle Bazarr downloads is dimmed about a
    minute later. You don't have to change anything in Bazarr.
 3. **Connect Plex, Jellyfin or Emby** if you use one. Your media server then shows the dimmed subtitle without
-   waiting for its next library scan, and Plex switches to it for you.
+   waiting for its next library scan, and Plex switches to it for you. A subtitle you download in Plex itself is
+   dimmed too: Dimmarr saves it next to the video, the way Bazarr would.
 4. **Choose your languages** (Settings → Subtitles) and where the dimmed subtitle should go.
 5. **Run Mass Apply** once, for everything you already have.
 
