@@ -83,8 +83,9 @@ class App:
                    enabled=lambda: self.cfg["updateCheck"])
         self._task("Test Connections", lambda: 900, self.test_all_connections, first_delay=3)
         # once after the update that fixed it, and from then on only when started by hand
-        self._task("Repair Dimmed Tracks", lambda: 0 if self.db.kv_get("placementChecked") else 86400,
-                   self.repair_placement, first_delay=300)
+        self._task("Repair Dimmed Tracks",
+                   lambda: 0 if self.db.kv_get("placementChecked") and self.db.kv_get("srtChecked") else 86400,
+                   lambda: self.repair(full=self.tasks["Repair Dimmed Tracks"]["manual"]), first_delay=300)
 
     def _on_settings(self, changed):
         if "logLevel" in changed:
@@ -103,12 +104,13 @@ class App:
     # ------------------------------------------------------------ tasks
     def _task(self, name, interval, fn, first_delay=0, enabled=lambda: True):
         t = {"name": name, "interval": interval, "fn": fn, "enabled": enabled, "last": None, "duration": None,
-             "next": time.time() + first_delay, "running": False, "trigger": threading.Event()}
+             "next": time.time() + first_delay, "running": False, "trigger": threading.Event(), "manual": False}
         self.tasks[name] = t
         def loop():
             while not self.stop.is_set():
                 iv = interval()
                 if t["trigger"].is_set() or (iv and enabled() and time.time() >= t["next"]):
+                    t["manual"] = t["trigger"].is_set()
                     t["trigger"].clear()
                     t["running"] = True
                     t0 = time.time()
@@ -1166,30 +1168,56 @@ class App:
                 self.db.kv_set("notifiedVersion", latest)
                 self.notify("update", f"Dimmarr {latest} is out (you have {__version__}).")
 
-    def repair_placement(self):
-        """Dimmarr 0.3.1 and earlier could store a dimmed track inside an MKV minutes behind its moments (see
-        engine._remux_cmd), and players then showed no subtitles after a while. Every MKV with a dimmed track is
-        checked from its index, and the ones affected are queued to be written again."""
-        n = checked = 0
+    def repair(self, full=True):
+        """Dimmed subtitles made by Dimmarr 0.3.3 and earlier that need writing again are found and queued:
+        an MKV track stored minutes behind its moments (see engine._remux_cmd), which players stopped showing after a
+        while, and a dimmed file made from an SRT those versions read wrong (see engine.loose_srt). Run by itself
+        after an update, it only does the checks it has not done yet; full: all of them (run by hand)."""
+        log = logging.getLogger("dimmarr.tasks")
+        placement = full or not self.db.kv_get("placementChecked")
+        srt = full or not self.db.kv_get("srtChecked")
+        checked = n = 0
         for path in self.db.dimmed_paths():
             if self.stop.is_set():
                 return
-            if not path.lower().endswith(".mkv") or not os.path.exists(path):
+            if not os.path.exists(path):
                 continue
             checked += 1
+            langs = set()
             try:
-                lags = engine.mkv.subtitle_lags(path)
-                if not lags or max(lags) <= engine.MISPLACED_SECONDS:
-                    continue
-                langs = engine.misplaced(path, engine.probe(path), self.cfg)
+                if placement and path.lower().endswith(".mkv"):
+                    lags = engine.mkv.subtitle_lags(path)
+                    if lags and max(lags) > engine.MISPLACED_SECONDS:
+                        langs |= engine.misplaced(path, engine.probe(path), self.cfg)
+                if srt:
+                    langs |= self.loose_sources(path)
             except Exception as e:
-                logging.getLogger("dimmarr.tasks").warning("Could not check %s: %s", path, e)
+                log.warning("Could not check %s: %s", path, e)
                 continue
             if langs and self.enqueue(path, "repair", PRIO_SCAN, sorted(langs), True):
                 n += 1
         self.db.kv_set("placementChecked", True)
-        logging.getLogger("dimmarr.tasks").info("Repair Dimmed Tracks: %d videos checked, %d queued to be written again",
-                                                checked, n)
+        self.db.kv_set("srtChecked", True)
+        log.info("Repair Dimmed Tracks: %d videos checked, %d queued to be written again", checked, n)
+
+    def loose_sources(self, path):
+        """languages of a video dimmed from an SRT file that older versions read wrong"""
+        cfg = dict(self.cfg.data)
+        res, side, bks = set(), None, self.db.backups(path)
+        for lang, t in self.db.tracks(path).items():
+            if t["status"] != "done" or t["src"] != "external":
+                continue
+            bk = bks.get(lang)
+            if bk and bk["kind"] == "ext" and not bk["orphaned"]:
+                src = bk["backup"] if (bk["orig"] or "").lower().endswith(".srt") else None   # the original kept aside
+            else:
+                if side is None:
+                    side = engine.available(path, None, cfg)
+                pick = engine.pick_source(side[lang], dict(cfg, sources="external_only")) if lang in side else None
+                src = pick[1]["path"] if pick and pick[1]["path"].lower().endswith(".srt") else None
+            if src and os.path.exists(src) and engine.loose_srt(engine.read_text(src, cfg["encodings"], lang)):
+                res.add(lang)
+        return res
 
     def cleanup_leftovers(self):
         n = 0

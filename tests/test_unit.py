@@ -1,5 +1,5 @@
 """Unit tests: no media, no GPU, no network. python3 -m unittest discover -s tests -p 'test_unit.py'"""
-import subprocess, json, logging, os, shutil, sys, tempfile, threading, time, unittest
+import subprocess, json, re, logging, os, shutil, sys, tempfile, threading, time, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from dimmarr import config as C, db as DBM, engine as E, integrations as I, languages as L, logs as LG, web as W
 
@@ -116,6 +116,25 @@ class Text(unittest.TestCase):
         self.assertEqual(c[0], (1.0, 2.5, "Merhaba")); self.assertEqual(c[1][2], "<i>İki</i>\nsatır")
         t = "﻿1\r\n00:00:01.5 --> 00:00:02.25\r\nA\r\n\r\n2\r\n00:01:00,000 --> 00:01:01,000\r\nB\r\n"
         self.assertEqual([(round(a, 3), round(b, 3), x) for a, b, x in E.parse_srt(t)], [(1.5, 2.25, "A"), (60.0, 61.0, "B")])
+    def test_parse_loose(self):
+        """read like ffmpeg (and the players built on it): every timestamp line starts a line of its own"""
+        t = ("1\n00:00:01,000 --> 00:00:02,000\nLine one\n\nLine two\n\n2\n00:00:03,000 --> 00:00:04,000\nB\n"
+             "00:00:05,000 --> 00:00:06,000\nC\n00:00:07,000 --> 00:00:08,000\nD\n   \njunk\n3\n"
+             "00:00:09,000 --> 00:00:10,000\nE\n\n4\n00.00.11,000 --> 00:00:12,000\n\nF\n\n5\n"
+             "00:00:13,000 --> 00:00:14,000\nG\t\t\n\n")
+        self.assertEqual(E.parse_srt(t), [(1.0, 2.0, "Line one\nLine two"), (3.0, 4.0, "B"), (5.0, 6.0, "C"),
+                                          (7.0, 8.0, "D\njunk"), (9.0, 10.0, "E"), (11.0, 12.0, "F"), (13.0, 14.0, "G")])
+        out = E.render_srt([(a, b, x, 0.5, None) for a, b, x in E.parse_srt(t)], cfg(bold=False, stripColors=True))
+        self.assertEqual(len(re.split(r"\n\s*\n", out.strip())), 7, "the dimmed file is well formed")
+        self.assertTrue(E.loose_srt(t))
+        self.assertFalse(E.loose_srt(SRT)); self.assertFalse(E.loose_srt("﻿" + SRT + "\n\n\t\n"))
+        self.assertFalse(E.loose_srt(out), "what Dimmarr writes is strict")
+        for bad in ("1\n00:00:01,000 --> 00:00:02,000\nA\n2\n00:00:03,000 --> 00:00:04,000\nB",   # no blank line
+                    "1\n00:00:01,000 --> 00:00:02,000\n\nA\n\n2\n00:00:03,000 --> 00:00:04,000\nB",  # blank before the text
+                    "1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00.00.03,000 --> 00:00:04,000\nB",    # dots
+                    "1\n00:00:01,000 --> 00:00:02,000\nA\n\nx\n2\n00:00:03,000 --> 00:00:04,000\nB"):  # text before a count
+            self.assertTrue(E.loose_srt(bad), bad)
+            self.assertFalse(E.loose_srt(E.render_srt([(a, b, x, 0.5, None) for a, b, x in E.parse_srt(bad)], cfg())))
     def test_encodings(self):
         with tempfile.NamedTemporaryFile(delete=False, suffix=".srt") as f:
             f.write("ğüşıöç ĞÜŞİÖÇ".encode("cp1254"))

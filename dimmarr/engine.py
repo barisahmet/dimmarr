@@ -639,21 +639,37 @@ LEGACY_ENCODING = {l: enc for enc, langs in {
     "cp1255": "he", "cp1256": "ar fa ur", "cp1257": "et lv lt", "cp1258": "vi", "cp874": "th",
     "cp932": "ja", "cp949": "ko", "gb18030": "zh"}.items() for l in langs.split()}
 
-TS = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
+TS = re.compile(r"(\d+)[:.](\d+)[:.](\d+)[,.](\d+)\s*-->\s*(\d+)[:.](\d+)[:.](\d+)[,.](\d+)")
 def parse_srt(text):
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    """read the way ffmpeg does: every timestamp line starts a line of its own, even with no blank line before it;
+    a number right before a timestamp is that line's count; blank lines inside a line are dropped"""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").strip().split("\n")
+    starts = [(i, m) for i, m in ((i, TS.search(l)) for i, l in enumerate(lines)) if m]
     cues = []
-    for block in re.split(r"\n\s*\n", text.strip()):
-        lines = block.split("\n")
-        for i, l in enumerate(lines):
-            m = TS.search(l)
-            if m:
-                g = [int(x) for x in m.groups()]
-                a = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 10 ** len(m.group(4))
-                b = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 10 ** len(m.group(8))
-                cues.append((a, b, "\n".join(lines[i + 1:]).strip("\n")))
-                break
+    for k, (i, m) in enumerate(starts):
+        body = lines[i + 1:starts[k + 1][0] if k + 1 < len(starts) else len(lines)]
+        if k + 1 < len(starts) and body and body[-1].strip().isdigit():
+            body = body[:-1]
+        g = [int(x) for x in m.groups()]
+        a = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 10 ** len(m.group(4))
+        b = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 10 ** len(m.group(8))
+        cues.append((a, b, "\n".join(l for l in body if l.strip())))
     return cues
+
+STRICT_TS = re.compile(r"\d+:\d+:\d+[,.]\d+\s*-->\s*\d+:\d+:\d+[,.]\d+")
+def loose_srt(text):
+    """True for an SRT not laid out the strict way (blank line, count, timestamp, text) that Dimmarr 0.3.3 and
+    earlier read wrong: they split at blank lines only, so they merged lines with no blank line between them,
+    dropped text after a blank line and skipped timestamps written with dots"""
+    blocks = re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("\r", "\n").strip())
+    for k, block in enumerate(blocks):
+        lines = block.split("\n")
+        ts = [i for i, l in enumerate(lines) if TS.search(l)]
+        if len(ts) != 1 or not STRICT_TS.search(lines[ts[0]]):
+            return True
+        if k and lines[:ts[0]] not in ([], [lines[0]] if lines[0].strip().isdigit() else None):
+            return True
+    return False
 
 def load_cues(src_file, cfg, tmpdir, lang=None):
     """any subtitle file -> [(start, end, srt-style text)]; lang helps to read files that are not UTF-8.

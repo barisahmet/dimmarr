@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4
+
+- Fixed an issue where some subtitle lines went missing or were merged together
+- Happened with subtitle files not laid out the usual way (no blank line between lines, odd timestamps)
+- Affected videos are repaired automatically after the update
+
 ## 0.3.3
 
 - Fixed an issue where subtitles stopped showing after a few minutes

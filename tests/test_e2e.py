@@ -791,10 +791,16 @@ class Engine(unittest.TestCase):
         try:
             for p in (v, f"{SRC}/emb_es.mkv"):
                 app.db.put_track(p, "tr", status="done")
-            app.repair_placement()
+            app.repair()
             self.assertEqual([(j["path"], j["langs"], j["force"], j["source"]) for j in app.db.queue_list()],
                              [(v, ["tr"], True, "repair")])
             self.assertTrue(app.db.kv_get("placementChecked"))
+            # once checked, the run after the next update leaves it to the new checks; a run by hand checks again
+            app.db.x("delete from queue")
+            app.repair(full=False)
+            self.assertEqual(app.db.queue_list(), [])
+            app.repair()
+            self.assertEqual([j["path"] for j in app.db.queue_list()], [v])
         finally:
             app.db.c.close()
         # processing it again writes the video again although the lines are the same
@@ -818,6 +824,39 @@ class Engine(unittest.TestCase):
         self.assertLess(max(M.subtitle_lags(v)), 1)
         self.assertEqual([tg(x).get("language") for x in subs(v)].count("spa"), 1, "still one Spanish track")
         self.assertEqual(set(self.db.backups(v)), {"es"}, "the original stays in its backup")
+
+    def test_40_a_loosely_written_srt_keeps_every_line(self):
+        loose = TR.replace("\n\n", "\n").replace("\n2\n", "\n").replace("\n4\n", "\n") \
+                  .replace("00:00:15,000 --> 00:00:16,000\n", "00:00:15,000 --> 00:00:16,000\n\n")
+        self.assertTrue(E.loose_srt(loose)); self.assertFalse(E.loose_srt(TR))
+        v = self.video(tr=False)
+        wr(os.path.splitext(v)[0] + ".tr.srt", loose)
+        self.run_(v, output="external")
+        out = rd(E.ext_out_path(v, "tr", dict(self.cfg, outputFormat="srt")))
+        self.assertFalse(E.loose_srt(out))
+        self.assertEqual([(a, b) for a, b, _ in E.parse_srt(out)], [(a, b) for a, b, _ in E.parse_srt(TR)])
+        self.assertEqual([x for _, _, x in E.parse_srt(out)].count(""), 0, "no line lost its text")
+        self.assertIn('<font color="#484848"><b>Karanlıkta bir satır</b></font>', out)
+        self.assertNotIn("-->", "".join(x for _, _, x in E.parse_srt(out)))
+        # the repair task finds the videos made from such a file, also when the original was kept aside
+        v2 = self.video(name="Show - S01E02.mkv")
+        kept = os.path.join(self.d, "kept.srt"); wr(kept, loose)
+        cfgdir = os.path.join(self.d, "config"); os.makedirs(cfgdir)
+        wr(os.path.join(cfgdir, "config.json"), json.dumps({"rootFolders": [{"path": os.path.join(self.d, "lib"), "type": "series"}]}))
+        app = App(cfgdir)
+        try:
+            for p in (v, v2):
+                app.db.put_track(p, "tr", status="done", src="external")
+            self.assertEqual(app.loose_sources(v), {"tr"})
+            self.assertEqual(app.loose_sources(v2), set())
+            app.db.put_backup(v2, "tr", "ext", os.path.splitext(v2)[0] + ".tr.srt", kept, None, "x")
+            self.assertEqual(app.loose_sources(v2), {"tr"})
+            app.repair()
+            self.assertEqual(sorted((j["path"], j["langs"], j["force"], j["source"]) for j in app.db.queue_list()),
+                             [(v, ["tr"], True, "repair"), (v2, ["tr"], True, "repair")])
+            self.assertTrue(app.db.kv_get("srtChecked"))
+        finally:
+            app.db.c.close()
 
     def test_24_embedded_track_is_only_read_when_there_is_work(self):
         v = self.video("emb_es.mkv", tr=False)
