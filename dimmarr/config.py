@@ -266,12 +266,12 @@ class Config:
         with self.lock:
             return dict(self.data["connections"][kind])
 
-    def save(self):
+    def save(self, candidate=None):
         with self.lock:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2, sort_keys=True)
+                json.dump(self.data if candidate is None else candidate, f, indent=2, sort_keys=True)
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
 
@@ -320,16 +320,17 @@ class Config:
                 raise ValueError("External File Tag: 2-20 lowercase letters/digits, not a language code")
             if new["trackTitle"].strip().lower() in {x["name"].lower() for x in L.all_languages()}:
                 raise ValueError("Track Title: use a word that is not a language name (e.g. Dimmed)")
+            self.save(new)
             self.data = new
-            self.save()
         for fn in self.listeners:
             fn(changed)
         return changed
 
     def regenerate_api_key(self):
         with self.lock:
-            self.data["apiKey"] = secrets.token_hex(16)
-            self.save()
+            new = dict(self.data, apiKey=secrets.token_hex(16))
+            self.save(new)
+            self.data = new
             return self.data["apiKey"]
 
     def style_fingerprint(self):

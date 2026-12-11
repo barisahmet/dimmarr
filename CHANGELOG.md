@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7
+
+- Undo checks the original subtitle before restoring it, Mass Apply respects your language choices, and Dimmarr leaves edited subtitles alone.
+
 ## 0.3.6
 
 - Added: subtitles you download in Plex are dimmed too

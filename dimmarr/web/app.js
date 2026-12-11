@@ -65,6 +65,7 @@ async function api(method, path, body, opts = {}) {
     body: body ? JSON.stringify(body) : undefined,
   });
   if (r.status === 401) { location.href = BASE + "/login"; throw new Error("Unauthorized"); }
+  if (r.ok && opts.binary) return r;
   const ct = r.headers.get("Content-Type") || "";
   const data = ct.includes("json") ? await r.json() : await r.text();
   if (!r.ok) { const e = new Error((data && data.error) || r.statusText); e.status = r.status; if (!opts.quiet) toast(e.message, "err"); throw e; }
@@ -233,8 +234,13 @@ function route(re, fn) { ROUTES.push([re, fn]); }
 let cleanup = [];
 let GEN = 0;                      // render generation: late responses of a page that was left are ignored
 function onLeave(fn) { cleanup.push(fn); }
+let canLeave = () => true;
+let position = history.state?.position ?? 0;
+history.replaceState({ position }, "");
 function navigate(path, replace) {
-  if (replace) history.replaceState({}, "", BASE + path); else history.pushState({}, "", BASE + path);
+  if (!canLeave()) return;
+  if (replace) history.replaceState({ position }, "", BASE + path);
+  else history.pushState({ position: ++position }, "", BASE + path);
   render();
 }
 async function render() {
@@ -261,7 +267,13 @@ document.addEventListener("click", e => {
     navigate(a.getAttribute("href").slice(BASE.length) || "/");
   }
 });
-window.addEventListener("popstate", render);
+window.addEventListener("popstate", e => {
+  const next = e.state?.position ?? 0;
+  if (next === position) return; // returning to the current entry after declining a navigation
+  if (!canLeave()) return history.go(position - next);
+  position = next;
+  render();
+});
 function every(ms, fn) { const t = setInterval(fn, ms); onLeave(() => clearInterval(t)); }
 
 // ------------------------------------------------------------------ library
@@ -269,11 +281,49 @@ async function getLibrary(kind, force) {
   if (!S.library[kind] || force) S.library[kind] = await GET("library?kind=" + kind);
   return S.library[kind];
 }
-function posterUrl(it) { return it.id != null ? `${BASE}/api/v1/poster/${it.source}/${it.id}?apikey=${encodeURIComponent(D.apiKey)}` : null; }
+function posterUrl(it) { return it.id != null ? `poster/${it.source}/${it.id}` : null; }
+
+// Load posters with the same authenticated headers as the API, keeping keys out of URLs.
+function loadPosters(root) {
+  const observer = new IntersectionObserver(entries => {
+    for (const { target: img, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      observer.unobserve(img);
+      GET(img.dataset.poster, { binary: true, quiet: true }).then(r => r.blob()).then(blob => {
+        if (!img.isConnected) return;
+        const url = URL.createObjectURL(blob);
+        img.onload = () => URL.revokeObjectURL(url);
+        img.addEventListener("error", () => URL.revokeObjectURL(url), { once: true });
+        img.src = url;
+      }).catch(() => { if (img.isConnected) img.dispatchEvent(new Event("error")); });
+    }
+  }, { rootMargin: "300px" });
+  $$("img[data-poster]", root).forEach(img => observer.observe(img));
+  return () => observer.disconnect();
+}
+
+document.addEventListener("click", async e => {
+  const button = e.target.closest("[data-download]");
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  try {
+    const response = await GET(button.dataset.download, { binary: true });
+    const link = document.createElement("a");
+    link.download = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "")?.[1] || "download";
+    link.href = URL.createObjectURL(await response.blob());
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  } catch (err) {
+    if (!err.status) toast(err.message, "err");
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function itemUrl(kind, it) { return `/${kind}/item?path=${encodeURIComponent(it.path)}`; }
 function prog(it) {
-  const pct = it.withSubs ? Math.round(100 * it.dimmed / it.withSubs) : 0;
-  return { pct, done: it.withSubs && it.dimmed >= it.withSubs };
+  const pct = it.withSubs ? Math.round(100 * it.complete / it.withSubs) : 0;
+  return { pct, done: it.withSubs && it.complete >= it.withSubs };
 }
 
 async function libraryPage(kind, gen) {
@@ -293,16 +343,19 @@ async function libraryPage(kind, gen) {
   ], loading());
   let items;
   try { items = await getLibrary(kind); } catch (e) { c.innerHTML = ""; return; }
+  let stopPosters = () => {};
+  onLeave(() => stopPosters());
   function draw() {
+    stopPosters();
     items = S.library[kind];
     let list = items.slice();
     if (filter === "subs") list = list.filter(x => x.withSubs);
-    if (filter === "missing") list = list.filter(x => x.withSubs && x.dimmed < x.withSubs);
-    if (filter === "done") list = list.filter(x => x.withSubs && x.dimmed >= x.withSubs);
+    if (filter === "missing") list = list.filter(x => x.withSubs && x.complete < x.withSubs);
+    if (filter === "done") list = list.filter(x => x.withSubs && x.complete >= x.withSubs);
     if (filter === "failed") list = list.filter(x => x.failed);
     const key = { title: x => x.sortTitle.toLowerCase(), progress: x => -prog(x).pct, files: x => -x.files, year: x => -(x.year || 0) }[sort];
     list.sort((a, b) => { const ka = key(a), kb = key(b); return ka < kb ? -1 : ka > kb ? 1 : a.sortTitle.localeCompare(b.sortTitle); });
-    const totals = items.reduce((a, x) => (a.files += x.files, a.subs += x.withSubs, a.dimmed += x.dimmed, a), { files: 0, subs: 0, dimmed: 0 });
+    const totals = items.reduce((a, x) => (a.files += x.files, a.subs += x.withSubs, a.dimmed += x.complete, a), { files: 0, subs: 0, dimmed: 0 });
     if (!items.length) {
       c.innerHTML = `<div class="empty">${icon(kind === "series" ? "tv" : "film")}<div>No ${kind} yet.</div>
         <p class="muted">Connect ${kind === "series" ? "Sonarr" : "Radarr"} or add a library folder.</p>
@@ -314,16 +367,17 @@ async function libraryPage(kind, gen) {
       c.innerHTML = head + `<div class="poster-grid">${list.map(it => {
         const p = prog(it), url = posterUrl(it);
         return `<a class="poster" data-link href="${BASE}${itemUrl(kind, it)}" title="${esc(it.title)}">
-          <div class="img">${url ? `<img loading="lazy" src="${url}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph',textContent:this.closest('a').title}))">` : `<div class="ph">${esc(it.title)}</div>`}${it.failed ? '<div class="flag" title="Has failures"></div>' : ""}</div>
+          <div class="img">${url ? `<img data-poster="${esc(url)}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph',textContent:this.closest('a').title}))">` : `<div class="ph">${esc(it.title)}</div>`}${it.failed ? '<div class="flag" title="Has failures"></div>' : ""}</div>
           <div class="progress ${p.done ? "done" : ""}"><div style="width:${p.pct}%"></div></div>
-          <div class="meta"><div class="title">${esc(it.title)}</div><div class="sub">${it.year ? it.year + " · " : ""}${it.dimmed}/${it.withSubs} dimmed</div></div></a>`;
+          <div class="meta"><div class="title">${esc(it.title)}</div><div class="sub">${it.year ? it.year + " · " : ""}${it.complete}/${it.withSubs} dimmed</div></div></a>`;
       }).join("")}</div>`;
+      stopPosters = loadPosters(c);
     } else {
       c.innerHTML = head + `<div class="table-wrap"><table class="t" data-cols="library"><thead><tr><th>Title</th><th data-col="year">Year</th><th data-col="langs">Languages</th><th data-col="files">Files</th><th data-col="todim" title="Files with subtitles in the languages Dimmarr dims">To Dim</th><th data-col="dimmed" style="width:220px">Dimmed</th></tr></thead><tbody>${list.map(it => {
         const p = prog(it);
         return `<tr><td><a data-link href="${BASE}${itemUrl(kind, it)}">${esc(it.title)}</a>${it.failed ? ` <span class="label err">${it.failed} failed</span>` : ""}</td><td>${it.year || ""}</td>
           <td>${it.languages.map(l => `<span class="lang-chip" title="${esc(langName(l))}">${esc(l)}</span>`).join("")}</td><td>${it.files}</td><td>${it.withSubs}</td>
-          <td><div class="progress lg ${p.done ? "done" : ""}"><div style="width:${p.pct}%"></div><span>${it.dimmed} / ${it.withSubs}</span></div></td></tr>`;
+          <td><div class="progress lg ${p.done ? "done" : ""}"><div style="width:${p.pct}%"></div><span>${it.complete} / ${it.withSubs}</span></div></td></tr>`;
       }).join("")}</tbody></table></div>`;
     }
   }
@@ -347,9 +401,9 @@ route(/^\/series\/?$/, (m, qs, gen) => libraryPage("series", gen));
 route(/^\/movies\/?$/, (m, qs, gen) => libraryPage("movies", gen));
 
 // ------------------------------------------------------------------ item page
-const STATUS_TEXT = { done: "Dimmed", failed: "Failed", skipped: "Skipped", undone: "Undone (not dimmed again automatically)" };
+const STATUS_TEXT = { done: "Dimmed", failed: "Failed", skipped: "Skipped", missing: "Dimmed output is missing", conflict: "Edited outside Dimmarr", undone: "Undone until the source changes" };
 function trackChip(l, t) {
-  const cls = !t ? "" : t.status === "done" ? (t.outdated ? "outdated" : "done") : t.status;
+  const cls = !t ? "" : t.status === "done" ? (t.outdated ? "outdated" : "done") : t.status === "conflict" ? "failed" : t.status;
   let tip = langName(l) + ": " + (!t ? "not dimmed yet" : t.outdated ? "dimmed with older settings" : STATUS_TEXT[t.status] || t.status);
   if (t && t.stats) tip += ` · ${t.stats.lines} lines, ${t.stats.darkest} darkest, ${t.stats.bright} bright (${t.stats.source}${t.stats.output ? " → " + (OUTPUTS[t.stats.output] || {}).label : ""})`;
   if (t && t.error) tip += " · " + t.error;
@@ -387,7 +441,7 @@ route(/^\/(series|movies)\/item$/, async (m, qs, gen) => {
       const g = parts.length > 1 ? parts.slice(0, -1).join("/") : (kind === "movies" ? "Files" : "Files");
       (groups[g] = groups[g] || []).push(f);
     }
-    const head = `<div class="item-header">${url ? `<img src="${url}" alt="" onerror="this.remove()">` : ""}
+    const head = `<div class="item-header">${url ? `<img data-poster="${esc(url)}" alt="" onerror="this.remove()">` : ""}
       <div><h1>${esc(it.title)}</h1><div class="muted">${esc(it.year || "")} ${it.network ? "· " + esc(it.network) : ""}</div>
       <div class="facts"><span class="label outline">${esc(path)}</span><span class="label accent">${files.length} files</span>
         <span class="label info">${withSubs} with subtitles</span><span class="label ok">${dimmed} dimmed</span></div>
@@ -395,6 +449,7 @@ route(/^\/(series|movies)\/item$/, async (m, qs, gen) => {
     c.innerHTML = "";
     c.style.padding = "0";
     c.appendChild(h(`<div>${head}</div>`));
+    onLeave(loadPosters(c));
     const body = h(`<div class="content"></div>`);
     c.appendChild(body);
     if (!files.length) { body.innerHTML = `<div class="empty">${icon("file")}<div>No video files indexed here yet.</div><p class="muted">Press Scan Library on the Series or Movies page.</p></div>`; return; }
@@ -405,7 +460,7 @@ route(/^\/(series|movies)\/item$/, async (m, qs, gen) => {
       $(".season-head", sec).onclick = () => sec.classList.toggle("collapsed");
       const tb = $("tbody", sec);
       for (const f of list) {
-        const tr = h(`<tr><td class="wrap">${esc(f.name)}${f.queued ? ' <span class="label info">queued</span>' : ""}</td><td class="nowrap muted">${esc(f.info && f.info.video || "")}</td><td class="nowrap muted">${f.info && f.info.duration ? esc(dur(f.info.duration)) : ""}</td>
+        const tr = h(`<tr><td class="wrap">${esc(f.name)}${f.error ? ` <span class="label err" title="${esc(f.error)}">failed</span>` : ""}${f.queued ? ' <span class="label info">queued</span>' : ""}</td><td class="nowrap muted">${esc(f.info && f.info.video || "")}</td><td class="nowrap muted">${f.info && f.info.duration ? esc(dur(f.info.duration)) : ""}</td>
           <td>${f.languages.length ? f.languages.map(l => trackChip(l, f.tracks[l])).join("") : '<span class="faint">none</span>'}</td>
           <td class="nowrap muted">${esc([...new Set(Object.values(f.tracks).filter(t => t.status === "done" && t.stats && t.stats.output).map(t => (OUTPUTS[t.stats.output] || {}).label || t.stats.output))].join(", "))}</td>
           <td class="nowrap muted">${esc(ago(Math.max(0, ...Object.values(f.tracks).map(t => t.updated || 0))) )}</td>
@@ -539,7 +594,7 @@ function drawPreview(cv, d) {
 route(/^\/massapply$/, async (m, qs, gen) => {
   await loadSettings();
   const c = page(gen, [{ label: "Refresh", icon: "refresh", onClick: () => load() }, { label: "Scan Library", icon: "search", onClick: async () => { await POST("command", { name: "scan" }); toast("Library scan started - counts update when it finishes"); } }], loading());
-  let stats = [], items = [];
+  let stats = [], items = [], revision = 0;
   const st = { langs: new Set(), all: false, mode: "missing", kinds: new Set(["series", "movies"]), scope: "all", picked: new Set(), output: S.settings.massOutputMode || "external" };
   async function load() {
     const [ls, se, mo, status] = await Promise.all([GET("languages"), getLibrary("series", true).catch(() => []), getLibrary("movies", true).catch(() => []), GET("system/status")]);
@@ -578,12 +633,27 @@ route(/^\/massapply$/, async (m, qs, gen) => {
         `<label><input type="checkbox" value="${esc(x.path)}" ${st.picked.has(x.path) ? "checked" : ""}> ${esc(x.title)} <span class="faint">${x.year || ""}</span></label>`).join("") || '<span class="muted">Nothing matches</span>';
     };
     drawPick();
-    const count = debounce(async () => {
-      const req = body();
-      if (!req) { $("#maCount", c).textContent = "0"; $("#maGo", c).disabled = true; return; }
-      const r = await POST("command", { name: "masspreview", ...req }, { quiet: true }).catch(() => ({ count: "?" }));
-      $("#maCount", c).textContent = r.count; $("#maGo", c).disabled = !r.count;
+    let preview = null;
+    const refresh = debounce(async (req, version) => {
+      if (version !== revision || gen !== GEN) return;
+      const result = await POST("command", { name: "masspreview", ...req }, { quiet: true }).catch(() => null);
+      if (version !== revision || gen !== GEN) return;
+      if (!result?.previewToken) {
+        $("#maCount", c).textContent = "Preview failed. Refresh to retry.";
+        return;
+      }
+      preview = { ...result, req, version };
+      $("#maCount", c).textContent = result.count;
+      $("#maGo", c).disabled = !result.count;
     }, 250);
+    function count() {
+      const req = body();
+      ++revision;
+      preview = null;
+      $("#maGo", c).disabled = true;
+      $("#maCount", c).textContent = req ? "…" : "0";
+      if (req) refresh(req, revision);
+    }
     const body = () => {
       const langs = st.all ? ["all"] : Array.from(st.langs);
       if (!langs.length || !st.kinds.size) return null;
@@ -595,7 +665,6 @@ route(/^\/massapply$/, async (m, qs, gen) => {
       if (t.id === "maAll") { st.all = t.checked; $$(".maLang", c).forEach(x => { x.disabled = st.all; x.checked = st.all || st.langs.has(x.value); }); }
       else if (t.classList.contains("maLang")) t.checked ? st.langs.add(t.value) : st.langs.delete(t.value);
       else if (t.name === "maMode") { st.mode = t.value; return draw(status); }
-      else if (t.name === "maOut") return;
       else if (t.classList.contains("maKind")) { t.checked ? st.kinds.add(t.value) : st.kinds.delete(t.value); drawPick(); }
       else if (t.name === "maScope") { st.scope = t.value; pick.style.display = st.scope === "pick" ? "" : "none"; $("#maFind", c).disabled = st.scope !== "pick"; }
       else if (t.closest("#maPick")) t.checked ? st.picked.add(t.value) : st.picked.delete(t.value);
@@ -603,13 +672,17 @@ route(/^\/massapply$/, async (m, qs, gen) => {
     };
     $("#maFind", c).oninput = drawPick;
     $("#maGo", c).onclick = async () => {
-      const req = body(); if (!req) return;
-      const n = $("#maCount", c).textContent;
+      if (!preview?.count) return;
+      const { req, count: n, version, previewToken } = preview;
       const msg = st.mode === "undo" ? `Undo dimming in ${n} files? Dimmarr removes its tracks and files and puts overwritten originals back, one file at a time in the background.`
         : `Queue ${n} files with the output "${OUTPUTS[st.output].label}"? They are worked through in the background. You can pause or clear the queue at any time.` +
           (st.output === "embedded" ? "\n\n⚠ " + OUTPUTS.embedded.warn : "");
       if (!(await confirmBox("Mass Apply", msg, st.mode === "undo" ? "Undo" : "Queue", st.mode === "undo" || st.output === "embedded" ? "danger" : "primary"))) return;
-      const r = await POST("command", { name: "massapply", ...req });
+      if (gen !== GEN || version !== revision) return;
+      $("#maGo", c).disabled = true;
+      const r = await POST("command", { name: "massapply", ...req, previewToken }).catch(() => null);
+      if (gen !== GEN || version !== revision) return;
+      if (!r) return count();
       toast(`${r.queued} files queued`, "ok");
       navigate("/activity/queue");
     };
@@ -635,16 +708,17 @@ route(/^\/activity\/queue$/, async (m, qs, gen) => {
     pb.innerHTML = icon(data.bulkPaused ? "play" : "pause") + `<span>${data.bulkPaused ? "Resume Bulk" : "Pause Bulk"}</span>`;
     const waits = data.waiting.map(w => `<div>${icon("clock")} <b>${esc(w.worker)}</b>: ${esc(w.reason)}</div>`).join("");
     c.innerHTML = `${data.bulkPaused ? `<div class="alert warning">${icon("pause")}<div>Bulk work is paused. New downloads are still dimmed.</div></div>` : ""}
+      ${data.items.some(it => it.state === "review") ? `<div class="alert warning">Older Mass Apply jobs with an unknown filter are on hold. Remove them and run Mass Apply again to confirm the languages.</div>` : ""}
       ${waits ? `<div class="alert info"><div>${waits}</div></div>` : ""}
       ${!data.items.length ? `<div class="empty">${icon("check")}<div>Queue is empty</div></div>` :
       `<div class="muted" style="margin-bottom:10px">${data.total} items${data.total > data.items.length ? `, showing the first ${data.items.length}` : ""}</div>
       <div class="table-wrap"><table class="t" data-cols="queue"><thead><tr><th style="width:36px"><input type="checkbox" id="qAll"></th><th data-col="status">Status</th><th>Title</th><th data-col="file" data-off>File</th><th data-col="folder" data-off>Folder</th><th data-col="source">Source</th><th data-col="output">Output</th><th data-col="langs">Languages</th><th data-col="added">Added</th></tr></thead><tbody>
       ${data.items.map(it => `<tr><td><input type="checkbox" class="qSel" value="${it.id}" ${selected.has(it.id) ? "checked" : ""}></td>
-        <td class="nowrap">${it.state === "processing" ? `<span class="label accent">Processing ${esc(dur(Date.now() / 1000 - it.started))}</span>` : it.state === "waiting" ? `<span class="label warn" title="Retry ${esc(ago(it.notbefore))}">Waiting</span>` : '<span class="label">Queued</span>'}</td>
+        <td class="nowrap">${it.state === "review" ? '<span class="label warn">Needs review</span>' : it.state === "processing" ? `<span class="label accent">Processing ${esc(dur(Date.now() / 1000 - it.started))}</span>` : it.state === "waiting" ? `<span class="label warn" title="Retry ${esc(ago(it.notbefore))}">Waiting</span>` : '<span class="label">Queued</span>'}</td>
         <td class="wrap" title="${esc(base(it.path))}">${esc(it.title || base(it.path))}</td><td class="wrap muted" style="font-size:12px">${esc(base(it.path))}</td><td class="wrap faint" style="font-size:12px">${esc(it.path.split("/").slice(0, -1).join("/"))}</td>
         <td class="nowrap">${esc(it.source)}${it.prio < 5 ? ' <span class="label info">priority</span>' : ""}</td>
         <td class="nowrap">${it.output ? `<span class="label outline">${esc(it.output === "undo" ? "Undo" : (OUTPUTS[it.output] || {}).label || it.output)}</span>` : ""}</td>
-        <td>${(it.langs || ["auto"]).map(l => `<span class="lang-chip">${esc(l)}</span>`).join("")}</td><td class="nowrap muted">${esc(ago(it.added))}</td></tr>`).join("")}
+        <td>${(it.langs || ["auto"]).map(l => `<span class="lang-chip">${esc(l)}</span>`).join("")}${it.excluded.length ? " except " + esc(it.excluded.join(", ")) : ""}</td><td class="nowrap muted">${esc(ago(it.added))}</td></tr>`).join("")}
       </tbody></table></div>`}`;
     const all = $("#qAll", c);
     if (all) all.onchange = () => { $$(".qSel", c).forEach(x => { x.checked = all.checked; all.checked ? selected.add(+x.value) : selected.delete(+x.value); }); };
@@ -991,11 +1065,13 @@ route(/^\/settings\/(media|subtitles|dimming|processing|general|ui)$/, async (m,
       toast("Settings saved", "ok"); draw();
       if (oldFp !== r.styleFingerprint) {     // the look changed: what is already dimmed still has the old one
         const req = { languages: ["all"], mode: "outdated" };
-        const n = (await POST("command", { name: "masspreview", ...req }, { quiet: true }).catch(() => ({ count: 0 }))).count;
-        if (!n) return;
+        const { count: n, previewToken } = await POST("command", { name: "masspreview", ...req }).catch(() => ({}));
+        if (!n || !previewToken || gen !== GEN) return;
         const later = "They keep their old look until you run Mass Apply → 'Older settings'.";
         if (await confirmBox("Update dimmed subtitles?", `${n} dimmed ${n === 1 ? "video still has" : "videos still have"} the old look. Update ${n === 1 ? "it" : "them"} now?\n\nThis runs in the background. A subtitle file takes a moment; a subtitle inside a video means that video is written again, which takes longer.`, "Update", "primary")) {
-          const q = await POST("command", { name: "massapply", ...req });
+          if (gen !== GEN) return;
+          const q = await POST("command", { name: "massapply", ...req, previewToken }).catch(() => null);
+          if (!q) return;
           toast(`${q.queued} ${q.queued === 1 ? "video" : "videos"} queued`, "ok");
         } else toast(later, "warn", 9000);
       }
@@ -1006,6 +1082,8 @@ route(/^\/settings\/(media|subtitles|dimming|processing|general|ui)$/, async (m,
       el.innerHTML = icon("sliders") + `<span>${vals.showAdvanced ? "Hide Advanced" : "Show Advanced"}</span>`; el.classList.toggle("on", vals.showAdvanced); draw();
     } },
   ]);
+  canLeave = () => !Object.keys(dirty).length || window.confirm("Discard unsaved settings?");
+  onLeave(() => { canLeave = () => true; });
   const leave = e => { if (Object.keys(dirty).length) { e.preventDefault(); e.returnValue = ""; } };
   window.addEventListener("beforeunload", leave); onLeave(() => window.removeEventListener("beforeunload", leave));
   function draw() {
@@ -1014,7 +1092,10 @@ route(/^\/settings\/(media|subtitles|dimming|processing|general|ui)$/, async (m,
     for (const f of sec.fields) {
       if (!visible(f, vals)) continue;
       const row = formRow(f, fieldInput(f, vals[f.key], v => {
-        vals[f.key] = v; dirty[f.key] = v; $("#tbSave").disabled = false;
+        vals[f.key] = v;
+        if (JSON.stringify(v) === JSON.stringify(S.settings[f.key])) delete dirty[f.key];
+        else dirty[f.key] = v;
+        $("#tbSave").disabled = !Object.keys(dirty).length;
         if (sec.fields.some(x => x.showIf && Object.keys(x.showIf).includes(f.key)) || ["outputFormat"].includes(f.key)) draw();
         if (sec.id === "dimming") { const d = $("#dimDemo", c); if (d) d.innerHTML = dimmingDemo(vals); updateScenes(c, vals); }
       }), f.advanced ? "adv" : "");
@@ -1163,7 +1244,7 @@ route(/^\/system\/logs$/, async (m, qs, gen) => {
   $("#lgSearch", c).oninput = debounce(e => { search = e.target.value; load(); }, 300);
   async function files() {
     const fl = await GET("system/logfiles");
-    modal({ title: "Log Files", body: fl.length ? `<div class="table-wrap"><table class="t"><tbody>${fl.map(f => `<tr><td><a href="${BASE}/api/v1/system/logfiles/${encodeURIComponent(f.name)}?apikey=${encodeURIComponent(D.apiKey)}">${esc(f.name)}</a></td><td class="muted">${bytes(f.size)}</td><td class="muted">${esc(when(f.modified))}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">No log files yet.</p>' });
+    modal({ title: "Log Files", body: fl.length ? `<div class="table-wrap"><table class="t"><tbody>${fl.map(f => `<tr><td><button class="btn" data-download="system/logfiles/${encodeURIComponent(f.name)}">${esc(f.name)}</button></td><td class="muted">${bytes(f.size)}</td><td class="muted">${esc(when(f.modified))}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">No log files yet.</p>' });
   }
   await load();
   every(4000, () => { if (auto) load().catch(() => {}); });
@@ -1181,7 +1262,7 @@ route(/^\/system\/updates$/, async (m, qs, gen) => {
 route(/^\/system\/backup$/, async (m, qs, gen) => {
   page(gen, null, `<fieldset><legend>Backup</legend></fieldset>
     <div class="card"><p>The backup holds your settings, Dimmarr's database (history, the queue, what is dimmed) and the originals of subtitles it overwrote. The brightness measurements aren't included; Dimmarr measures a video again when it needs to.</p>
-    <a class="btn primary" href="${BASE}/api/v1/system/backup?apikey=${encodeURIComponent(D.apiKey)}">${icon("download")} Download Backup</a>
+    <button class="btn primary" data-download="system/backup">${icon("download")} Download Backup</button>
     <p class="help" style="margin-top:14px">To restore it: stop Dimmarr, unzip everything into the config folder and start Dimmarr again.</p></div>`);
 });
 

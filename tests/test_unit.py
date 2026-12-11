@@ -284,6 +284,44 @@ class Database(unittest.TestCase):
         self.assertEqual(self.db.enqueue_many(["/a", "/c", "/d"], "mass", 9, False, ["all"]), 2)
         self.db.queue_clear(bulk_only=True)
         self.assertEqual([x["path"] for x in self.db.queue_list()], ["/b"])
+    def test_old_queue_preserves_delays_and_holds_ambiguous_mass_jobs(self):
+        self.db.x("drop table queue")
+        self.db.x("create table queue(id integer primary key autoincrement, path text, langs text, source text,"
+                  "prio int, force int, added real, notbefore real, rerun int, output text, unique(path, prio))")
+        self.db.x("insert into queue values(1,'/v','[\"tr\"]','manual',1,1,1,0,0,'external')")
+        self.db.x("insert into queue values(2,'/m','[\"all\"]','mass apply',9,0,1,0,0,'overwrite')")
+        later = time.time() + 900
+        self.db.x("insert into queue values(3,'/d',null,'scan',5,0,1,?,0,null)", (later,))
+        self.db.c.close()
+        self.db = DBM.DB(os.path.join(self.d, "x.db"))
+        self.assertEqual(self.db.next_job()["id"], 1)
+        self.db.finish(1)
+        self.assertIsNone(self.db.next_job())
+        self.assertEqual(self.db.queue_list()[0]["notbefore"], later)
+        self.assertEqual(self.db.queue_list()[1]["mode"], "review")
+        self.db.enqueue("/m", ["tr"], "mass apply", 9, False, "external", "missing")
+        self.assertEqual(self.db.next_job()["langs"], ["tr"])
+
+    def test_postponed_duplicate_and_partial_cancellation(self):
+        self.db.enqueue("/v", ["tr", "es"], "manual", 1, True, "external")
+        job = self.db.next_job()
+        self.db.postpone(job["id"], 600)
+        self.assertFalse(self.db.enqueue("/v", ["es"], "manual", 1, True, "external"))
+        self.assertIsNone(self.db.next_job())
+        self.db.cancel_opposite("/v", True, langs=["es"], output="undo")
+        self.assertEqual(self.db.queue_list()[0]["langs"], ["tr"])
+        self.assertFalse(self.db.finish(job["id"]))
+        self.db.enqueue("/v", ["all"], "undo", 2, output="undo")
+        self.db.cancel_opposite("/v", False, langs=["tr"], output="external")
+        self.assertEqual(self.db.next_job()["excluded"], ["tr"])
+
+    def test_cancelled_job_is_not_retried_if_deferred(self):
+        self.db.enqueue("/v", ["tr"], "manual", 1, True, "overwrite")
+        job = self.db.next_job()
+        self.db.cancel_opposite("/v", True, langs=["tr"], output="undo")
+        self.db.postpone(job["id"], 10)
+        self.assertEqual(self.db.queue_count(), 0)
+
     def test_tracks_history(self):
         self.db.put_track("/v", "tr", status="done", colored_hash="h", stats={"lines": 3})
         self.db.put_track("/v", "tr", err=None)
@@ -740,7 +778,8 @@ class Connections(unittest.TestCase):
         calls = []
         p.item = lambda local, token=None: ("1", "20", no_file)
         p.req = lambda m, path, token=None, **kw: calls.append(kw)
-        self.assertEqual(p.select_dimmed("/v", {"tr": {"file": "v.tr.dimmed.srt", "new": True}}, "auto", "tr", ["tr"], attempts=1, wait=0), "tr")
+        self.assertEqual(p.select_dimmed("/v", {"tr": {"file": "v.tr.dimmed.srt", "new": True}}, "auto", "tr", ["tr"],
+                                         attempts=1, wait=0, before=[no_file[0], no_file[2]]), "tr")
         self.assertEqual(calls, [{"subtitleStreamID": "9", "allParts": 1}], "no file attribute: the newest external one")
         self.assertIsNone(p.select_dimmed("/v", {"tr": {"file": "v.tr.srt"}}, "auto", "tr", ["tr"], attempts=1, wait=0),
                           "an overwritten file is not guessed")

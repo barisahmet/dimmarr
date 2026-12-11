@@ -154,12 +154,17 @@ Every setting has a line that says what it's for. The **?** next to it tells you
 | **Embedded track** | A new track inside the MKV, called *Dimmed*, next to the original. The video file is written again. | Keeping everything in one file |
 
 New downloads and Mass Apply each have their own setting, and you can choose again for every run.
+Mass Apply checks each language separately. **Older settings** updates only existing dimmed subtitles.
+If the selection changes before you confirm, check the new preview. Older queued jobs whose original filter
+cannot be recovered appear as **Needs review**. Remove those entries and run Mass Apply again.
 
 All of these numbers and colors are settings. The Dimming page shows a live preview while you change them, and
 every file has a **Preview** button that draws the brightness of the whole movie with the color of each line.
 
 Changed your mind? **Undo Dimming** (on a movie or series page, or in Mass Apply) removes what Dimmarr added and
-puts overwritten originals back.
+puts overwritten originals back. Automatic jobs leave that language alone until its source changes.
+If an original is missing or damaged, or you edited a dimmed subtitle, Dimmarr leaves the affected file
+alone and reports the problem. Keep your own backup of the library.
 
 ## Questions
 
@@ -219,7 +224,9 @@ docker compose pull && docker compose up -d
 
 Dimmarr tells you under **System → Updates** when there's a new version; it never updates by itself.
 Everything it knows is in the `config` folder. **System → Backup** downloads the important part as a ZIP:
-settings, database, and the originals of subtitles you overwrote.
+settings, database, and the originals of subtitles you overwrote. Dimmarr checks the archive against a file
+manifest before sending it. To restore, stop Dimmarr and extract the archive into an empty config folder
+at the same path. Keep the old config folder until you have checked the restored library.
 
 ## API
 
@@ -233,6 +240,9 @@ header.
 | `GET /api/v1/system/status` · `system/health` · `system/logs?level=warning` | How Dimmarr is doing |
 | `POST /api/v1/webhook/sonarr` · `radarr` | Where Sonarr and Radarr report new files (`?apikey=`) |
 | `POST /api/v1/webhook/bazarr` | `video=<path>` dims one video now, for Bazarr's custom post-processing |
+
+For a batch, send `masspreview` with the same options as `massapply`. Include the returned `previewToken`
+when you queue the batch. A changed selection returns HTTP 409 so you can preview it again.
 
 ## Development
 

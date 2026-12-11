@@ -1,16 +1,19 @@
 """SQLite state: per-file index, per-(file, language) results, persistent queue and history."""
 import json, sqlite3, threading, time
 
-SCHEMA = """
+QUEUE_SCHEMA = """
+create table if not exists queue(
+    id integer primary key autoincrement, path text, langs text, source text, prio int, force int,
+    added real, notbefore real default 0, rerun int default 0, output text, mode text, excluded text);
+"""
+
+SCHEMA = QUEUE_SCHEMA + """
 create table if not exists files(
     path text primary key, vsig text, info text, langs text, scanned real);
 create table if not exists tracks(
     path text, lang text, src text, ssig text, status text, colored_hash text, style text,
     stats text, err text, updated real, primary key(path, lang));
-create table if not exists queue(
-    id integer primary key autoincrement, path text, langs text, source text, prio int, force int,
-    added real, notbefore real default 0, rerun int default 0, output text, unique(path, prio));
-    -- output: embedded / external / overwrite / undo; null = the setting for that kind of job
+create table if not exists failures(path text primary key, message text, ts real);
 create table if not exists history(
     id integer primary key autoincrement, ts real, path text, lang text, event text, source text, detail text);
 create index if not exists history_ts on history(ts);
@@ -35,7 +38,34 @@ class DB:
         self.c = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
         self.c.execute("pragma journal_mode=wal")
         self.c.executescript(SCHEMA)
+        # Previous queues had UNIQUE(path, prio), which merged incompatible output choices.
+        if "mode" not in {r[1] for r in self.c.execute("pragma table_info(queue)")}:
+            self.c.executescript("""
+                begin immediate;
+                alter table queue rename to old_queue;
+            """ + QUEUE_SCHEMA + """
+                insert into queue(id,path,langs,source,prio,force,added,notbefore,rerun,output)
+                    select id,path,langs,source,prio,force,added,notbefore,0,output from old_queue;
+                -- Older Mass Apply requests did not record whether to target missing or outdated tracks.
+                -- Keep ambiguous requests visible for review, but never broaden their scope on restart.
+                update queue set mode='review' where source='mass apply' and force=0;
+                update queue set mode='all' where source='mass apply' and force=1;
+                update queue set mode='undo' where source='mass undo';
+                drop table old_queue;
+                commit;
+            """)
+        self.c.execute("create index if not exists queue_path on queue(path,prio)")
         self.lock = threading.RLock()
+        self.claimed = set()
+        # Retain evidence for pre-ID embedded replacements before orphan cleanup removes their old tracks.
+        for path, lang, meta, digest, stats in self.q(
+                "select path,lang,meta,colored_hash,stats from backups join tracks using(path,lang) "
+                "where kind='emb' and status='done' and colored_hash is not null"):
+            meta = json.loads(meta or "null") or {}
+            if not meta.get("id") and "outputHash" not in meta:
+                stats = json.loads(stats or "null") or {}
+                meta.update(outputHash=digest, videoSig=stats.get("vsig"), cueCount=stats.get("lines"))
+                self.x("update backups set meta=? where path=? and lang=?", (json.dumps(meta), path, lang))
 
     def q(self, sql, args=()):
         with self.lock:
@@ -71,6 +101,7 @@ class DB:
         with self.lock:
             self.c.execute("delete from files where path=?", (path,))
             self.c.execute("delete from tracks where path=?", (path,))
+            self.c.execute("delete from failures where path=?", (path,))
 
     # ---- originals replaced by "overwrite" (kind ext: the subtitle file at orig; kind emb: a track in the video)
     COLS = "path, lang, kind, orig, backup, meta, written, created, orphaned"
@@ -92,6 +123,9 @@ class DB:
 
     def backups_by_hash(self, whash):
         return [self._bk(r) for r in self.q(f"select {self.COLS} from backups where whash=?", (whash,))]
+
+    def embedded_backups(self, lang):
+        return [self._bk(r) for r in self.q(f"select {self.COLS} from backups where kind='emb' and lang=?", (lang,))]
 
     def orphaned_count(self):
         return self.q("select count(*) from backups where orphaned is not null")[0][0]
@@ -121,44 +155,49 @@ class DB:
         return [r[0] for r in self.q("select distinct path from tracks where status='done' order by path")]
 
     def put_track(self, path, lang, **kw):
-        cur = self.tracks(path).get(lang, {})
-        cur.update(kw)
-        self.x("insert or replace into tracks values(?,?,?,?,?,?,?,?,?,?)",
-               (path, lang, cur.get("src"), cur.get("ssig"), cur.get("status"), cur.get("colored_hash"),
-                cur.get("style"), json.dumps(cur.get("stats")), cur.get("err"), time.time()))
+        with self.lock:
+            cur = self.tracks(path).get(lang, {})
+            cur.update(kw)
+            self.x("insert or replace into tracks values(?,?,?,?,?,?,?,?,?,?)",
+                   (path, lang, cur.get("src"), cur.get("ssig"), cur.get("status"), cur.get("colored_hash"),
+                    cur.get("style"), json.dumps(cur.get("stats")), cur.get("err"), time.time()))
 
     # ---- queue
-    def enqueue(self, path, langs=None, source="manual", prio=5, force=False, output=None):
-        """returns True when added. One entry per path and priority: a second request is merged into the existing
-        one (languages, force; the newest explicit output wins) and marks it to run again if it is already
-        running, so nothing is lost."""
+    def enqueue(self, path, langs=None, source="manual", prio=5, force=False, output=None, mode=None):
+        """Merge compatible work only. A pending duplicate keeps its delay and runs just once."""
         with self.lock:
-            cur = self.c.execute("insert or ignore into queue(path, langs, source, prio, force, added, output) "
-                                 "values(?,?,?,?,?,?,?)",
-                                 (path, json.dumps(langs), source, prio, int(force), time.time(), output))
-            if cur.rowcount > 0:
-                return True
-            r = self.c.execute("select langs from queue where path=? and prio=?", (path, prio)).fetchone()
-            old = json.loads(r[0] or "null") if r else None
-            merged = merge_langs(old, langs)
-            self.c.execute("update queue set langs=?, force=max(force, ?), rerun=1, notbefore=0, "
-                           "output=coalesce(?, output) where path=? and prio=?",
-                           (json.dumps(merged), int(force), output, path, prio))
-            return False
+            rows = self.q("select id,langs,source,output,mode,excluded from queue where path=? and prio=?",
+                          (path, prio))
+            for i, raw, src, prior, policy, excluded in rows:
+                if (prior, policy, src) != (output, mode, source) or json.loads(excluded or "[]"):
+                    continue
+                merged = merge_langs(json.loads(raw or "null"), langs)
+                self.c.execute("update queue set langs=?,force=max(force,?),rerun=? where id=?",
+                               (json.dumps(merged), int(force), int(i in self.claimed), i))
+                return False
+            self.c.execute("insert into queue(path,langs,source,prio,force,added,output,mode) "
+                           "values(?,?,?,?,?,?,?,?)", (path, json.dumps(langs), source, prio, int(force),
+                                                      time.time(), output, mode))
+            return True
 
-    def enqueue_many(self, items, source, prio, force, langs, output=None):
+    def enqueue_many(self, items, source, prio, force, langs, output=None, mode=None, running=()):
         n = 0
         with self.lock:
             self.c.execute("begin")
             try:
                 for p in items:
-                    n += self.enqueue(p, langs, source, prio, force, output)
-            finally:
+                    selected = items[p] if isinstance(items, dict) else langs
+                    if mode:
+                        self.cancel_opposite(p, mode == "undo", running, selected, output)
+                    n += self.enqueue(p, selected, source, prio, force, output, mode)
                 self.c.execute("commit")
+            except BaseException:
+                self.c.execute("rollback")
+                raise
         return n
 
-    def next_job(self, max_prio=None, min_prio=None, skip=(), skip_paths=()):
-        sql = "select id, path, langs, source, prio, force, output from queue where notbefore<=?"
+    def next_job(self, max_prio=None, min_prio=None, skip=(), skip_paths=(), claim=True):
+        sql = "select id,path,langs,source,prio,force,output,mode,excluded from queue where notbefore<=? and mode is not 'review'"
         args = [time.time()]
         if skip_paths:
             sql += f" and path not in ({','.join('?' * len(skip_paths))})"; args += list(skip_paths)
@@ -169,54 +208,83 @@ class DB:
         if skip:
             sql += f" and id not in ({','.join('?' * len(skip))})"; args += list(skip)
         sql += " order by prio, id limit 1"
-        r = self.q(sql, args)
-        if not r:
-            return None
-        i, p, langs, src, prio, force, output = r[0]
-        return {"id": i, "path": p, "langs": json.loads(langs or "null"), "source": src, "prio": prio, "force": bool(force),
-                "output": output}
-
-    def cancel_opposite(self, path, undo, running=()):
-        """remove queued requests of the other kind for path (processing vs undo), except running ones"""
-        cond = "path=? and " + ("coalesce(output, '')!='undo'" if undo else "output='undo'")
-        args = [path]
         with self.lock:
-            if running:                    # a running one finishes, but must not run once more afterwards
-                ph = ",".join("?" * len(running))
-                self.c.execute(f"update queue set rerun=0 where {cond} and id in ({ph})", args + list(running))
-                cond += f" and id not in ({ph})"; args += list(running)
-            return self.c.execute(f"delete from queue where {cond}", args).rowcount
+            r = self.q(sql, args)
+            if not r:
+                return None
+            i, p, langs, src, prio, force, output, mode, excluded = r[0]
+            if claim:
+                self.claimed.add(i)
+            return {"id": i, "path": p, "langs": json.loads(langs or "null"), "source": src, "prio": prio,
+                    "force": bool(force), "output": output, "mode": mode, "excluded": json.loads(excluded or "[]")}
+
+    def cancel_opposite(self, path, undo, running=(), langs=None, output=None):
+        """Supersede only overlapping languages. Wildcard requests remember exclusions."""
+        removed = 0
+        selected = set(langs or ["all"])
+        with self.lock:
+            for i, raw, prior, excluded, mode in self.q("select id,langs,output,excluded,mode from queue where path=?", (path,)):
+                if mode != "review" and (prior == "undo") == undo and (undo or output is None or output == prior):
+                    continue
+                old = set(json.loads(raw or "null") or ["all"])
+                if "all" not in selected:
+                    if old & {"all", "auto"}:
+                        omit = sorted(set(json.loads(excluded or "[]")) | selected)
+                        self.x("update queue set excluded=? where id=?", (json.dumps(omit), i))
+                        continue
+                    if not old & selected:
+                        continue
+                    left = old - selected
+                    if left:
+                        self.x("update queue set langs=? where id=?", (json.dumps(sorted(left)), i))
+                        continue
+                if i in running or i in self.claimed:
+                    # The current pass may already be writing. Never retry it if it is deferred.
+                    self.x("update queue set rerun=0, excluded='[\"all\"]' where id=?", (i,))
+                else:
+                    self.c.execute("delete from queue where id=?", (i,))
+                    removed += 1
+        return removed
 
     def dequeue(self, job_id):
-        self.x("delete from queue where id=?", (job_id,))
+        with self.lock:
+            self.claimed.discard(job_id)
+            self.x("delete from queue where id=?", (job_id,))
 
     def finish(self, job_id):
         """done: remove the entry unless another request came in meanwhile (then it runs once more)"""
         with self.lock:
+            self.claimed.discard(job_id)
             if self.c.execute("delete from queue where id=? and rerun=0", (job_id,)).rowcount:
                 return False
             self.c.execute("update queue set rerun=0 where id=?", (job_id,))
             return True
 
     def postpone(self, job_id, seconds):
-        self.x("update queue set notbefore=? where id=?", (time.time() + seconds, job_id))
+        with self.lock:
+            self.claimed.discard(job_id)
+            self.x("delete from queue where id=? and excluded='[\"all\"]'", (job_id,))
+            self.x("update queue set notbefore=?,rerun=0 where id=?", (time.time() + seconds, job_id))
 
     def remove_queued(self, ids):
         with self.lock:
             for i in ids:
-                self.c.execute("delete from queue where id=?", (i,))
+                self.dequeue(i)
 
     def queue_list(self, limit=200, offset=0):
-        rows = self.q("select id, path, langs, source, prio, force, added, notbefore, output from queue order by prio, id "
+        rows = self.q("select id, path, langs, source, prio, force, added, notbefore, output, mode, excluded from queue order by prio, id "
                       "limit ? offset ?", (limit, offset))
         return [{"id": r[0], "path": r[1], "langs": json.loads(r[2] or "null"), "source": r[3], "prio": r[4],
-                 "force": bool(r[5]), "added": r[6], "notbefore": r[7], "output": r[8]} for r in rows]
+                 "force": bool(r[5]), "added": r[6], "notbefore": r[7], "output": r[8], "mode": r[9],
+                 "excluded": json.loads(r[10] or "[]")} for r in rows]
 
     def queue_count(self):
         return self.q("select count(*) from queue")[0][0]
 
     def queue_clear(self, bulk_only=True):
-        self.x("delete from queue where prio>=?", (5 if bulk_only else 0,))
+        with self.lock:
+            self.x("delete from queue where prio>=?", (5 if bulk_only else 0,))
+            self.claimed.intersection_update(i for i, in self.q("select id from queue"))
 
     # ---- history
     def add_history(self, path, lang, event, source, detail=None):

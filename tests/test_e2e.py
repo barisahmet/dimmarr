@@ -2,7 +2,9 @@
 A 20 s clip: black for 10 s, white for 10 s; one subtitle line in each half."""
 import http.cookiejar, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from dimmarr import config as C, engine as E, mkv as M, pgs as P, web as W
+from pathlib import Path
+from unittest.mock import Mock, patch
+from dimmarr import config as C, engine as E, integrations as I, mkv as M, pgs as P, web as W
 from dimmarr.app import App, PLACEMENT_CHECK
 from dimmarr.db import DB
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -478,7 +480,7 @@ class Engine(unittest.TestCase):
         new += " " * (st.st_size - len(new.encode()))
         with open(moved, "r+", encoding="utf-8") as f:
             f.write(new)
-        os.utime(moved, (st.st_atime, st.st_mtime))
+        os.utime(moved, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.assertEqual(E.sig(moved), self.db.backups(v)["tr"]["written"], "looks identical by size/time/inode")
         self.run_(v, output="overwrite")
         self.assertEqual(rd(self.db.backups(v)["tr"]["backup"]), new, "the content shows it is a new original")
@@ -1021,6 +1023,518 @@ class Engine(unittest.TestCase):
         self.assertEqual(len(subs(v)), 1)
 
 
+class Regressions(unittest.TestCase):
+    def setUp(self):
+        x = self.x = Engine()
+        x.setUp()
+        self.addCleanup(x.tearDown)
+        with patch("dimmarr.app.logs.setup"):
+            self.app = App(x.state)
+        self.app.db.c.close()
+        self.app.db = x.db
+        self.app.cfg.data.update(
+            settleSeconds=0, gpu="cpu", measureMode="full",
+            rootFolders=[{"path": str(Path(x.lib).parents[1]), "type": "series"}],
+        )
+        self.cfg = self.app.cfg.data
+        self.db = x.db
+
+    def overwrite_spanish(self):
+        v = self.x.video("emb_es.mkv", tr=False)
+        self.cfg["overwriteEmbedded"] = "replace"
+        E.process(v, self.cfg, self.db, self.x.state, output="overwrite")
+        return v, Path(self.db.backups(v)["es"]["backup"])
+
+    def undo_attempt(self, video):
+        try:
+            E.undo(video, self.cfg, self.db, self.x.state)
+        except (E.Skip, RuntimeError, OSError):
+            pass  # Refusing a destructive action is fine. Check the resulting files.
+
+    def test_01_missing_backup_preserves_the_only_track(self):
+        v, backup = self.overwrite_spanish()
+        backup.rename(backup.with_suffix(".offline"))
+        self.undo_attempt(v)
+        self.assertEqual(len(subs(v)), 1, "Undo removed the last Spanish subtitle")
+
+    def test_02_short_backup_cannot_replace_complete_track(self):
+        v, backup = self.overwrite_spanish()
+        wr(backup, rd(backup).split("\n\n")[0] + "\n\n")
+        self.undo_attempt(v)
+        cues = E.parse_srt(extract(v, subs(v)[0]["index"]))
+        self.assertEqual(len(cues), 5, "A partial backup replaced a complete track")
+
+    def test_03_read_error_preserves_external_backup(self):
+        v = self.x.video()
+        self.x.run_(v, output="overwrite")
+        b = self.db.backups(v)["tr"]
+        real_open = open
+
+        def sometimes_unreadable(path, *args, **kwargs):
+            if path == b["orig"]:
+                raise OSError("temporary read error")
+            return real_open(path, *args, **kwargs)
+
+        with patch("builtins.open", sometimes_unreadable):
+            self.undo_attempt(v)
+        self.assertTrue(Path(b["backup"]).exists(), "The original backup was deleted")
+        self.assertIn("tr", self.db.backups(v))
+
+    def test_04_ambiguous_move_never_restores_other_dialogue(self):
+        self.cfg["overwriteEmbedded"] = "replace"
+        for i, word in enumerate(("Una", "Dos")):
+            v = str(Path(self.x.lib) / f"Test{i}.mkv")
+            sub = str(Path(self.x.d) / f"es{i}.srt")
+            wr(sub, ES.replace("Una", word))
+            sh("ffmpeg", "-v", "error", "-i", SRC + "/plain.mkv", "-i", sub,
+                  "-map", "0", "-map", "1", "-c", "copy", "-c:s", "srt", "-metadata:s:s:0",
+                  "language=spa", "-disposition:s:0", "default", v)
+            E.process(v, self.cfg, self.db, self.x.state, output="overwrite")
+            os.rename(v, v + ".moved.mkv")
+            self.db.orphan_backups(v)
+            self.db.drop_file(v)
+        missing = self.db.orphaned_backups()
+        v = missing[1]["path"] + ".moved.mkv"
+        before = extract(v, subs(v)[0]["index"])
+        E.undo(v, self.cfg, self.db, self.x.state)
+        self.assertTrue(subs(v), "Ambiguous restore removed the only track")
+        after = extract(v, subs(v)[0]["index"])
+        self.assertEqual("Una" in after, "Una" in before, "Restored the other movie's dialogue")
+
+    def test_05_same_size_edit_while_overwriting_survives(self):
+        v = self.x.video()
+        f = str(Path(v).with_suffix(".tr.srt"))
+        second = int(os.stat(f).st_mtime)
+        os.utime(f, (second, second))
+        real_commit = E.commit
+
+        def late_edit(out, target, expected, *args, **kwargs):
+            wr(target, TR.replace("Son", "NEW"))
+            os.utime(target, (second, second))
+            return real_commit(out, target, expected, *args, **kwargs)
+
+        with patch.object(E, "commit", late_edit):
+            try:
+                self.x.run_(v, output="overwrite")
+            except (E.Skip, RuntimeError):
+                pass
+        self.assertTrue("NEW" in rd(f), "The last-second edit disappeared")
+
+    def test_06_style_update_is_limited_to_already_dimmed_languages(self):
+        v = self.x.video("emb_es.mkv")
+        self.cfg.update(languageMode="preferred", preferredLanguages=["tr"],
+                        massOutputMode="overwrite", overwriteEmbedded="replace")
+        E.process(v, self.cfg, self.db, self.x.state, output="external",
+                  job_langs=["tr"], style_fp=self.app.cfg.style_fingerprint())
+        self.app.cfg.update({"darkColor":"#545454"}, None)
+        self.app.mass_apply(["all"], mode="outdated")
+        self.app._run_job(self.db.next_job())
+        self.assertNotIn("es", list(self.db.tracks(v)), "Updating Turkish also processed Spanish")
+        self.assertFalse(tg(subs(v)[0]).get("dimmarr"))
+
+    def test_07_output_choices_remain_per_language(self):
+        v = self.x.video("emb_es.mkv")
+        self.app.enqueue(v, "manual", 1, ["tr"], True, "external")
+        self.app.enqueue(v, "manual", 1, ["es"], True, "overwrite")
+        for _ in range(4):
+            job = self.db.next_job()
+            if not job:
+                break
+            self.app._run_job(job)
+        self.assertEqual(self.db.tracks(v)["tr"]["stats"]["output"], "external")
+
+    def test_08_playback_started_during_remux_preserves_video(self):
+        v = self.x.video()
+        playing = set()
+        before = E.sig(v)
+        real_mux = E._mux
+
+        def start_watching(*args, **kwargs):
+            real_mux(*args, **kwargs)
+            playing.add(v)
+
+        with patch.object(E, "_mux", start_watching):
+            try:
+                self.x.run_(v, output="embedded", is_playing=playing.__contains__)
+            except (E.Skip, RuntimeError):
+                pass
+        self.assertIn(v, playing)
+        self.assertEqual(before, E.sig(v), "Replaced the video during playback")
+
+    def test_09_undo_restores_the_original_default(self):
+        v = self.x.video("emb_es.mkv", tr=False)
+        self.assertEqual(subs(v)[0]["disposition"]["default"], 1)
+        self.x.run_(v, output="embedded")
+        E.undo(v, self.x.cfg, self.db, self.x.state)
+        self.assertEqual(subs(v)[0]["disposition"]["default"], 1)
+
+    def test_10_rotating_key_updates_existing_webhook(self):
+        client = I.Arr("sonarr", self.cfg["connections"]["sonarr"])
+        url = "http://local.invalid/api/v1/webhook/sonarr?apikey="
+        existing = dict(id=1, fields=[dict(name="url", value=url + "before")],
+                        **{k: True for k in client.webhook_events()})
+        client.get = Mock(return_value=[existing])
+        with patch.object(I, "http") as send:
+            client.add_webhook("http://local.invalid", "after")
+        self.assertTrue(send.called, "The webhook with the old key was left in place")
+        self.assertIn(url + "after", str(send.call_args))
+
+    def test_11_no_early_success_on_plex_download(self):
+        plex = I.Plex(self.cfg["connections"]["plex"])
+        old = dict(id="10", languageCode="tur", key="/10", providerTitle="OpenSubtitles",
+                   streamType="3", selected="1")
+        new = dict(id="11", languageCode="tur", key="/11", file="x.tr.dimmed.srt", streamType="3")
+        plex.item = Mock(side_effect=[("1","1",[old]), ("1","1",[old,new])])
+        plex.req = Mock()
+        plex.select_dimmed("x", {"tr":{"file":"x.tr.dimmed.srt","new":True}},
+                           "auto", "tr", ["tr"], attempts=2, wait=0)
+        self.assertTrue(plex.req.called, "Plex selection ended on the existing download")
+        self.assertEqual(plex.req.call_args.kwargs["subtitleStreamID"], "11")
+
+    def test_12_deleted_output_is_eligible_for_repair(self):
+        v = self.x.video()
+        self.x.run_(v, output="external")
+        Path(v).with_suffix(".tr.dimmed.srt").unlink()
+        self.app.scan()
+        eligible = v in self.app.mass_candidates(["tr"], mode="missing")
+        self.assertTrue(eligible, "Deleted subtitle is still marked done")
+
+    def test_sidecar_ownership_and_format_change(self):
+        v = self.x.video()
+        old = Path(v).with_suffix(".tr.dimmed.srt")
+        old.write_text("user file")
+        with self.assertRaises(RuntimeError):
+            self.x.run_(v, output="external")
+        self.assertEqual(old.read_text(), "user file")
+        old.unlink()
+        self.x.run_(v, output="external")
+        self.x.cfg["outputFormat"] = "ass"
+        self.x.run_(v, output="external", force=True)
+        new = old.with_suffix(".ass")
+        self.assertTrue(new.exists())
+        self.assertFalse(old.exists())
+        new.write_text("edited subtitle")
+        self.app.scan()
+        self.assertEqual(self.db.tracks(v)["tr"]["status"], "conflict")
+        with self.assertRaises(RuntimeError):
+            self.x.run_(v, output="external", force=True)
+        self.undo_attempt(v)
+        self.assertEqual(new.read_text(), "edited subtitle")
+
+    def test_video_replaced_while_publishing_sidecar(self):
+        v = self.x.video()
+        publish = E.publish_new
+
+        def replace(out, target):
+            result = publish(out, target)
+            if target.endswith(".dimmed.srt"):
+                shutil.copy(f"{SRC}/emb_es.mkv", v + ".new")
+                os.replace(v + ".new", v)
+            return result
+        with patch.object(E, "publish_new", replace), self.assertRaises(RuntimeError):
+            self.x.run_(v, output="external")
+        self.assertFalse(Path(v).with_suffix(".tr.dimmed.srt").exists())
+        self.assertNotIn("tr", self.db.tracks(v))
+
+    def test_hindi_and_unlabelled_round_trip(self):
+        v = self.x.video(tr=False)
+        self.cfg.update(includeUndetermined=True, autoProcessNew=True)
+        self.db.kv_set("installed", 0)
+        for suffix in (".hi.srt", ".srt"):
+            Path(v).with_suffix(suffix).write_text(TR)
+        self.app.scan()
+        self.assertEqual(self.db.queue_list()[0]["langs"], ["hi", "und"])
+        E.process(v, self.cfg, self.db, self.x.state, output="external")
+        self.assertEqual(set(self.db.tracks(v)), {"hi", "und"})
+        E.undo(v, self.cfg, self.db, self.x.state)
+        for lang in ("hi", "und"):
+            self.assertFalse(Path(v).with_suffix(f".{lang}.dimmed.srt").exists())
+
+    def test_automatic_jobs_respect_undo_and_new_languages(self):
+        v = self.x.video()
+        self.cfg.update(autoProcessNew=True, outputMode="external")
+        self.db.kv_set("installed", 0)
+        self.x.run_(v, output="external")
+        E.undo(v, self.cfg, self.db, self.x.state, job_langs=["tr"])
+        Path(v).with_suffix(".es.srt").write_text(ES)
+        self.app.scan()
+        self.assertEqual(self.db.queue_list()[0]["langs"], ["es"])
+        self.app._run_job(self.db.next_job())
+        self.app.enqueue(v, "bazarr", force=True)
+        self.app._run_job(self.db.next_job())
+        self.assertEqual(self.db.tracks(v)["tr"]["status"], "undone")
+        self.assertEqual(self.db.tracks(v)["es"]["status"], "done")
+        Path(v).with_suffix(".tr.srt").write_text(TR.replace("Son", "New"))
+        self.app.scan()
+        self.assertEqual(self.db.queue_list()[0]["langs"], ["tr"])
+
+    def test_scan_uses_one_preferred_source_and_obeys_source_filter(self):
+        v = self.x.video()
+        self.cfg.update(autoProcessNew=True, preferNonHI=True)
+        self.db.kv_set("installed", 0)
+        Path(v).with_suffix(".tr.sdh.srt").write_text(TR)
+        self.x.run_(v, output="external")
+        self.app.scan()
+        self.app.scan()
+        self.assertEqual(self.db.queue_count(), 0)
+        self.cfg["sources"] = "embedded_only"
+        Path(v).with_suffix(".es.srt").write_text(ES)
+        self.app.scan()
+        self.assertEqual(self.db.queue_count(), 0)
+
+    def test_automatic_failure_visible_without_losing_a_successful_language(self):
+        v = self.x.video("emb_es.mkv")
+        self.x.run_(v, job_langs=["tr"], output="external")
+        self.app.enqueue(v, "bazarr", force=True)
+        with patch.object(E, "_extract_track", side_effect=RuntimeError("cannot extract Spanish")):
+            self.app._run_job(self.db.next_job())
+        self.assertEqual(self.db.tracks(v)["tr"]["status"], "done")
+        self.assertEqual(self.db.tracks(v)["es"]["status"], "failed")
+        self.assertEqual(self.app.status()["failed"], 1)
+        folder = os.path.dirname(self.x.lib)
+        stats = self.app._folder_stats()[folder]
+        self.assertEqual((stats["failed"], stats["complete"]), (1, 0))
+        self.assertIn("Spanish", self.app.item_files(folder)[0]["error"])
+
+    def test_repair_retries_offline_and_unreadable_files_only(self):
+        a = self.x.video()
+        b = self.x.video(name="second.mkv")
+        self.db.put_track(a, "tr", status="done")
+        self.db.put_track(b, "tr", status="done")
+        os.rename(b, b + ".offline")
+        self.app.repair(full=False)
+        self.assertFalse(self.db.kv_get("srtChecked"))
+        self.assertEqual(self.db.kv_get("repairPending"), [b])
+        os.rename(b + ".offline", b)
+        with patch.object(self.app, "loose_sources", side_effect=OSError("offline")) as read:
+            self.app.repair(full=False)
+            read.assert_called_once_with(b)
+        self.assertEqual(self.db.kv_get("repairPending"), [b])
+        self.app.repair(full=False)
+        self.assertTrue(self.db.kv_get("srtChecked"))
+        self.assertEqual(self.db.kv_get("repairPending"), [])
+
+    def test_a_short_subtitle_does_not_measure_the_video(self):
+        v = self.x.video()
+        Path(v).with_suffix(".tr.srt").write_text(TR.split("\n\n")[0] + "\n")
+        with patch.object(E, "load_or_measure") as measure:
+            self.x.run_(v, output="external")
+            measure.assert_not_called()
+
+    def test_measurement_cache_recovers(self):
+        v = self.x.video()
+        self.x.run_(v, output="external")
+        cache = Path(E._luma_file(v, E.video_stream(probe(v)), self.x.cfg, self.x.state))
+        cache.write_bytes(b"bad cache")
+        with self.assertRaisesRegex(E.Skip, "not measured"):
+            E.preview(v, "tr", self.x.cfg, self.db, self.x.state)
+        self.assertTrue(Path(str(cache) + ".bad").exists())
+        self.x.run_(v, output="external", force=True)
+        self.assertTrue(E.preview(v, "tr", self.x.cfg, self.db, self.x.state))
+
+    def test_pending_undo_prevents_automatic_reprocessing(self):
+        v = self.x.video()
+        self.x.run_(v, output="external")
+        self.app.enqueue(v, "undo", 8, ["tr"], output="undo")
+        self.app.enqueue(v, "bazarr", 1, force=True)
+        with patch.object(E, "load_or_measure") as measure:
+            self.app._run_job(self.db.next_job())
+            measure.assert_not_called()
+        self.app._run_job(self.db.next_job())
+        self.assertEqual(self.db.tracks(v)["tr"]["status"], "undone")
+
+    def test_backup_works_even_when_the_original_is_removed_during_export(self):
+        import zipfile
+        v, original = self.overwrite_spanish()
+        b = self.db.backups(v)["es"]
+        write = zipfile.ZipFile.write
+
+        def concurrent_delete(z, *args, **kwargs):
+            if original.exists():
+                E.remove_backup(self.db, v, b)
+            return write(z, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory(dir=self.x.state) as stage:
+            with patch.object(zipfile.ZipFile, "write", concurrent_delete):
+                archive = W.write_backup(self.app, stage)
+            self.assertFalse(original.exists())
+            with zipfile.ZipFile(archive) as z:
+                self.assertIsNone(z.testzip())
+                self.assertIn(str(original.relative_to(self.x.state)), json.loads(z.read("manifest.json"))["sha1"])
+                z.extractall(self.x.state)
+        restored = DB(os.path.join(self.x.state, "dimmarr.db"))
+        self.addCleanup(restored.c.close)
+        self.assertEqual(E.verify_backup(restored.backups(v)["es"]), b["meta"]["originalHash"])
+        E.undo(v, self.cfg, restored, self.x.state)
+        self.assertIn("Una", extract(v, subs(v)[0]["index"]))
+
+    def test_backup_export_rejects_missing_and_corrupt_originals(self):
+        v, original = self.overwrite_spanish()
+        original.write_text("corrupt")
+        for missing in (False, True):
+            if missing:
+                original.unlink()
+            with tempfile.TemporaryDirectory(dir=self.x.state) as stage, self.assertRaises(W.Api) as e:
+                W.write_backup(self.app, stage)
+            self.assertEqual(e.exception.status, 409)
+            self.assertIn("es", self.db.backups(v))
+
+    def test_failed_settings_save_is_atomic(self):
+        listener = Mock()
+        self.app.cfg.listeners.append(listener)
+        old = self.app.cfg.public()
+        with patch.object(self.app.cfg, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.app.cfg.update({"outputMode": "overwrite"}, None)
+            with self.assertRaises(OSError):
+                self.app.cfg.regenerate_api_key()
+        listener.assert_not_called()
+        self.assertEqual(old, self.app.cfg.public())
+
+    def test_preview_token_binds_exact_languages_and_worker_rechecks(self):
+        v = self.x.video()
+        self.db.put_file(v, E.sig(v), {}, ["tr"])
+        plan, output, token = self.app.mass_plan(["all"])
+        self.assertEqual(plan, {v: ["tr"]})
+        self.db.put_file(v, E.sig(v), {}, ["es"])
+        with self.assertRaises(ValueError):
+            self.app.mass_apply(["all"], preview_token=token)
+        self.assertEqual(self.db.queue_count(), 0)
+        self.db.put_file(v, E.sig(v), {}, ["tr"])
+        self.app.mass_apply(["all"], preview_token=token)
+        self.db.put_track(v, "tr", status="undone")
+        with patch.object(E, "process") as run:
+            self.app._run_job(self.db.next_job())
+            run.assert_not_called()
+
+    def test_failed_bazarr_feed_does_not_replay_history(self):
+        v = self.x.video()
+        old = {"key": "old", "lang": "tr", "subtitle": str(Path(v).with_suffix(".tr.srt"))}
+        b = Mock()
+        b.recent.side_effect = [OSError("offline"), [], [old], [], [dict(old, key="new"), old], []]
+        b.video_for.return_value = v
+        self.app.connection = lambda kind: b
+        self.app.enabled = lambda kind: kind == "bazarr"
+        self.app.poll_bazarr()
+        self.assertEqual(self.db.kv_get("bazarrFeeds"), ["movies"])
+        self.app.poll_bazarr()
+        self.assertEqual(self.db.queue_count(), 0)
+        self.app.poll_bazarr()
+        self.assertEqual(self.db.queue_count(), 1)
+        b.video_for.assert_called_once_with(dict(old, key="new"))
+
+    def test_learned_folders_used_for_repair_and_preview(self):
+        v = self.x.video(tr=False)
+        d = Path(self.x.lib) / "Learned"
+        d.mkdir()
+        (d / Path(v).with_suffix(".tr.srt").name).write_text(TR.replace("\n\n", "\n"))
+        self.db.kv_set("learnedSubtitleDirs", ["Learned"])
+        cfg = self.app.effective_settings()
+        E.process(v, cfg, self.db, self.x.state, output="external")
+        self.assertEqual(self.app.loose_sources(v), {"tr"})
+        self.assertTrue(E.preview(v, "tr", cfg, self.db, self.x.state))
+        with self.assertRaisesRegex(E.Skip, "no eligible"):
+            E.preview(v, "tr", dict(cfg, sources="embedded_only"), self.db, self.x.state)
+
+    def test_plex_download_rechecks_playback_and_skips_forced_sources(self):
+        v = self.x.video(tr=False)
+        Path(v).with_suffix(".en.forced.srt").write_text(TR)
+        self.cfg["skipForced"] = True
+        self.cfg["connections"]["plex"]["downloads"] = True
+        self.db.put_file(v, E.sig(v), {}, ["en"])
+        plex = Mock(c={"pathMappings": []})
+        plex.videos.return_value = ["11"]
+        plex.downloads.return_value = [("11", v, {"id": "1", "key": "k", "languageCode": "eng", "codec": "srt"})]
+        plex.fetch.return_value = TR.encode()
+        self.app.plex = lambda: plex
+        self.app.playing = Mock(side_effect=[set(), {v}, set(), set()])
+        self.app.poll_plex(full=True)
+        target = Path(v).with_suffix(".en.srt")
+        self.assertFalse(target.exists())
+        self.assertEqual(self.db.kv_get("plexWaiting"), ["11"])
+        self.app.poll_plex(full=True)
+        self.assertTrue(target.exists())
+        self.assertEqual(self.db.queue_list()[0]["langs"], ["en"])
+
+    def test_plex_undo_ignores_stale_dimmed_stream(self):
+        plex = I.Plex(self.cfg["connections"]["plex"])
+        old = dict(id="10", languageCode="tur", selected="1", key="/10", file="x.tr.dimmed.srt")
+        new = dict(id="11", languageCode="tur", key="/11", file="x.tr.srt")
+        plex.item = Mock(side_effect=[("1", "1", [old]), ("1", "1", [new, old])])
+        plex.req = Mock()
+        plex.select_dimmed("x", {"tr": {"any": True}}, "auto", "tr", ["tr"], attempts=2, wait=0,
+                           before=[old], is_dimmed=self.app._dimmed_stream(self.cfg))
+        self.assertEqual(plex.req.call_args.kwargs["subtitleStreamID"], "11")
+
+    def test_unknown_sessions_defer_writes(self):
+        v = self.x.video()
+        srv = Mock()
+        srv.playing.side_effect = [{v}, OSError("offline"), set()]
+        self.app.media_servers = lambda: [("plex", srv)]
+        self.assertTrue(self.app.unsafe_to_write(v))
+        with self.assertRaisesRegex(E.Skip, "defer:"):
+            self.app.unsafe_to_write(v)
+        self.assertIn(v, self.app.playing())
+        self.assertFalse(self.app.unsafe_to_write(v))
+
+    def test_cleanup_only_removes_generated_temporaries(self):
+        v = self.x.video()
+        generated = Path(E.tmp_beside(v, ".dimmarr.tmp.mkv"))
+        unrelated = Path(self.x.lib) / ".my.dimmarr.tmp.notes"
+        unrelated.write_text("keep")
+        self.app.cleanup_leftovers()
+        self.assertTrue(unrelated.exists())
+        self.assertFalse(generated.exists())
+
+    def test_scan_handles_old_timestamps_and_preserved_modification_time(self):
+        v = self.x.video()
+        self.x.run_(v, output="external")
+        self.cfg.update(autoProcessNew=True, includeUndetermined=True)
+        self.db.kv_set("installed", time.time())
+        self.app.scan()
+        self.assertEqual(self.db.queue_count(), 0)
+        original = Path(v).with_suffix(".tr.srt")
+        before = original.stat()
+        original.write_text(TR.replace("Son", "NOW"))
+        os.utime(original, ns=(before.st_atime_ns, before.st_mtime_ns))
+        unlabelled = Path(v).with_suffix(".srt")
+        unlabelled.write_text(TR)
+        os.utime(unlabelled, (1, 1))
+        self.app.scan()
+        self.assertEqual(self.db.queue_list()[0]["langs"], ["tr", "und"])
+        self.x.run_(v, output="external", job_langs=["tr"])
+        self.assertIn("NOW", Path(v).with_suffix(".tr.dimmed.srt").read_text())
+
+    def test_undo_rechecks_playback_before_replacing_an_mkv(self):
+        v, original = self.overwrite_spanish()
+        before = E.sig(v)
+        with self.assertRaisesRegex(E.Skip, "defer:playing"):
+            E.undo(v, self.cfg, self.db, self.x.state, is_playing=Mock(side_effect=[False, True]))
+        self.assertEqual(before, E.sig(v))
+        self.assertTrue(original.exists())
+        self.assertIn("es", self.db.backups(v))
+
+    def test_failed_embedded_overwrite_does_not_leave_a_false_replacement(self):
+        v = self.x.video("emb_es.mkv", tr=False)
+        self.cfg["overwriteEmbedded"] = "replace"
+        before = E.sig(v)
+        with patch.object(E, "_mux", side_effect=RuntimeError("failed")), self.assertRaises(RuntimeError):
+            E.process(v, self.cfg, self.db, self.x.state, output="overwrite")
+        self.assertEqual(E.sig(v), before)
+        self.assertFalse(self.db.backups(v))
+
+    def test_commit_refuses_a_filesystem_without_safe_publication(self):
+        target = Path(self.x.lib) / "subtitle.srt"
+        new = target.with_suffix(".tmp")
+        target.write_text("original")
+        new.write_text("new")
+        with patch.object(E, "_rename_noreplace", return_value=None), patch.object(os, "link", side_effect=OSError):
+            with self.assertRaises(RuntimeError):
+                E.commit(str(new), str(target), E.sig(target))
+        self.assertEqual(target.read_text(), "original")
+        self.assertEqual(new.read_text(), "new")
+
+
 class Service(unittest.TestCase):
     """the App + web server: scan, Mass Apply, queue workers, API, auth, webhooks"""
     @classmethod
@@ -1080,6 +1594,12 @@ class Service(unittest.TestCase):
         self.assertEqual(st, 200); self.assertIn("version", s)
         self.assertEqual(self.call("GET", "/api/v1/nothing")[0], 404)
 
+    def test_1_log_omits_query_values(self):
+        with self.assertLogs("dimmarr.web", "DEBUG") as logs:
+            self.call("GET", "/api/v1/ping?apikey=dummy-secret")
+        self.assertIn("/api/v1/ping", str(logs.output))
+        self.assertNotIn("dummy-secret", str(logs.output))
+
     def test_2_scan_mass_apply_and_workers(self):
         self.app.scan()
         st, langs = self.call("GET", "/api/v1/languages")
@@ -1087,6 +1607,9 @@ class Service(unittest.TestCase):
         self.assertEqual(self.app.db.queue_count(), 0, "the existing library is not queued by a scan")
         st, r = self.call("POST", "/api/v1/command", {"name": "masspreview", "languages": ["tr"], "mode": "missing"})
         self.assertEqual(r["count"], 2)
+        self.assertEqual(self.call("POST", "/api/v1/command", {"name": "massapply", "languages": ["es"],
+                              "mode": "missing", "previewToken": r["previewToken"]})[0], 409)
+        self.assertEqual(self.app.db.queue_count(), 0)
         st, r = self.call("POST", "/api/v1/command", {"name": "massapply", "languages": ["tr"], "mode": "missing",
                                                       "scope": [os.path.join(self.lib, "Show A")], "output": "embedded"})
         self.assertEqual(r["queued"], 1)

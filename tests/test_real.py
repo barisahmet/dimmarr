@@ -34,12 +34,20 @@ def plain(t):
 class Real(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.work = os.environ.get("DIMMARR_REAL_WORK") or tempfile.mkdtemp(prefix="dimmarr-real-")
-        shutil.rmtree(cls.work, ignore_errors=True); os.makedirs(cls.work)
-        for f in glob.glob(os.path.join(FX, "*")):
+        files = [f for f in glob.glob(os.path.join(FX, "*")) if os.path.isfile(f)]
+        if not any(f.endswith(".mkv") for f in files):
+            raise ValueError("DIMMARR_REAL_FIXTURES contains no MKV clips")
+        parent = os.environ.get("DIMMARR_REAL_WORK") or None
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        work = tempfile.TemporaryDirectory(prefix="dimmarr-real-", dir=parent)
+        cls.addClassCleanup(work.cleanup)
+        cls.work = work.name
+        for f in files:
             shutil.copy2(f, cls.work)
         cls.state = os.path.join(cls.work, ".state"); os.makedirs(cls.state)
         cls.db = DB(os.path.join(cls.state, "db"))
+        cls.addClassCleanup(cls.db.c.close)
         cls.cfg = C.defaults()
         cls.cfg.update(settleSeconds=0, outputMode="embedded", measureMode="full", languageMode="preferred",
                        preferredLanguages=["tr"], trackTitle="Colored",
@@ -54,10 +62,6 @@ class Real(unittest.TestCase):
                 cls.results[n] = s
         print("\n" + "\n".join(f"  {n}: {r if isinstance(r, E.Skip) else [e[:2] for e in r.events]}"
                                for n, r in cls.results.items()), flush=True)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.db.c.close()
 
     def test_1_every_turkish_file_dimmed_safely(self):
         for n in self.names:

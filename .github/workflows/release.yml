@@ -6,7 +6,12 @@ permissions:
   contents: write
   packages: write
 jobs:
+  checks:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
   image:
+    needs: checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,6 +19,17 @@ jobs:
         run: |
           v=$(python3 -c "import re;print(re.search(r'\"(.+)\"', open('dimmarr/__init__.py').read()).group(1))")
           test "v$v" = "${GITHUB_REF_NAME}" || { echo "dimmarr/__init__.py says $v, tag is ${GITHUB_REF_NAME}"; exit 1; }
+      - name: Release notes from the changelog
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          text = open("CHANGELOG.md").read()
+          m = re.search(rf"^## {re.escape(version)}\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+          assert m and m.group(1).strip(), f"CHANGELOG.md has no section for {version}"
+          # the changelog is wrapped for reading as a file; a release shows every line break
+          open("notes.md", "w").write(re.sub(r"\n +(?=\S)", " ", m.group(1).strip()) + "\n")
+          EOF
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -36,17 +52,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-      - name: Release notes from the changelog
-        run: |
-          python3 - <<'EOF'
-          import os, re
-          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
-          text = open("CHANGELOG.md").read()
-          m = re.search(rf"^## {re.escape(version)}\n(.*?)(?=^## |\Z)", text, re.S | re.M)
-          assert m and m.group(1).strip(), f"CHANGELOG.md has no section for {version}"
-          # the changelog is wrapped for reading as a file; a release shows every line break
-          open("notes.md", "w").write(re.sub(r"\n +(?=\S)", " ", m.group(1).strip()) + "\n")
-          EOF
       - name: GitHub release
         uses: softprops/action-gh-release@v2
         with:

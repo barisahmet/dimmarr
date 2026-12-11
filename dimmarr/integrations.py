@@ -107,15 +107,17 @@ class Arr:
 
     def webhook_installed(self, url_prefix):
         return next((n for n in self.get("notification") if any(
-            f.get("name") == "url" and str(f.get("value", "")).startswith(url_prefix) for f in n.get("fields", []))), None)
+            f.get("name") == "url" and str(f.get("value", "")).split("?", 1)[0] == url_prefix for f in n.get("fields", []))), None)
 
     def add_webhook(self, dimmarr_url, api_key):
         url = f"{dimmarr_url.rstrip('/')}/api/v1/webhook/{self.kind}?apikey={api_key}"
         cur = self.webhook_installed(f"{dimmarr_url.rstrip('/')}/api/v1/webhook/{self.kind}")
         if cur:
             missing = [k for k in self.webhook_events() if k in cur and not cur[k]]
-            if not missing:
+            field = next(f for f in cur["fields"] if f["name"] == "url")
+            if not missing and field.get("value") == url:
                 return "already installed"
+            field["value"] = url
             for k in missing:
                 cur[k] = True
             http("PUT", f"{self.base}/api/v3/notification/{cur['id']}", {"X-Api-Key": self.c["apiKey"]}, body=cur,
@@ -199,15 +201,11 @@ class Bazarr:
         d = self.get("system/status")["data"]
         return f"Bazarr {d.get('bazarr_version', '')}"
 
-    def recent(self, length=50):
+    def recent(self, length=50, feeds=("episodes", "movies")):
         """newest subtitle events: [{key, video, subtitle, lang, ts, description}]"""
         out = []
-        for kind in ("episodes", "movies"):
-            try:
-                data = self.get(f"{kind}/history", start=0, length=length).get("data", [])
-            except Exception as e:
-                log.debug("bazarr %s history: %s", kind, e)
-                continue
+        for kind in feeds:
+            data = self.get(f"{kind}/history", start=0, length=length)["data"]
             for h in data:
                 sub = h.get("subtitles_path")
                 if not sub:
@@ -382,12 +380,15 @@ class Plex:
         if sec:
             self.req("GET", f"/library/sections/{sec['key']}/refresh", path=os.path.dirname(pp))
 
-    def selected_language(self, local, token=None):
+    def selection(self, local, token=None):
         it = self.item(local, token)
         if not it:
-            return None
-        sel = [s for s in it[2] if s.get("selected") == "1"]
-        return L.normalize(sel[0].get("languageCode")) if sel else ""
+            return None, None
+        sel = next((s for s in it[2] if s.get("selected") == "1"), None)
+        return (L.normalize(sel.get("languageCode")) if sel else ""), it[2]
+
+    def selected_language(self, local, token=None):
+        return self.selection(local, token)[0]
 
     @staticmethod
     def stream_matches(s, t):
@@ -400,28 +401,44 @@ class Plex:
             return not s.get("file") and s.get("title") == t["title"]
         return s.get("forced") != "1"
 
-    def select_dimmed(self, local, targets, mode, prev_lang, preferred, attempts=12, wait=10, token=None):
+    def select_dimmed(self, local, targets, mode, prev_lang, preferred, attempts=12, wait=10, token=None,
+                      before=None, is_dimmed=None):
         """after a refresh: point an account's subtitle choice at the dimmed track (targets: lang -> match);
         token: another account's (default: the owner's)"""
-        langs = list(targets)
+        previous = {s.get("id") for s in before or ()}
+        initial = next((s.get("id") for s in before or () if s.get("selected") == "1"), None)
         for _ in range(attempts):
             time.sleep(wait)
             it = self.item(local, token)
             if not it:
                 continue
             _, part, subs = it
+            selected = next((s for s in subs if s.get("selected") == "1"), None)
+            if selected and prev_lang and L.normalize(selected.get("languageCode")) != prev_lang:
+                return None
+            if before is not None and (selected or {}).get("id") != initial:
+                # A viewer made a new choice while the server was indexing.
+                if selected or any(s.get("id") == initial for s in subs):
+                    return None
             dimmed = {}
             for s in subs:                 # last wins (Dimmarr's tracks are appended)
                 l = L.normalize(s.get("languageCode"))
-                if l in targets and self.stream_matches(s, targets[l]):
-                    dimmed[l] = s
+                if l not in targets or not self.stream_matches(s, targets[l]):
+                    continue
+                if targets[l].get("any"):
+                    if self.is_download(s) or (is_dimmed and is_dimmed(s) is not False):
+                        continue
+                    if not is_dimmed and s.get("title") == "Dimmed":
+                        continue
+                dimmed[l] = s
             for l, t in targets.items():   # Plex versions that do not list the file of an external subtitle:
-                if l not in dimmed and t.get("new"):   # a file Dimmarr just added is the newest external one
+                if l not in dimmed and t.get("new") and before is not None:
                     ext = [s for s in subs if L.normalize(s.get("languageCode")) == l and s.get("key")
+                           and s.get("id") and s.get("id") not in previous and not self.is_download(s)
                            and not s.get("file") and s.get("forced") != "1"]
-                    if ext:
-                        dimmed[l] = max(ext, key=lambda s: int(s.get("id") or 0))
-            if not set(langs) & set(dimmed):
+                    if len(ext) == 1:
+                        dimmed[l] = ext[0]
+            if not dimmed or (prev_lang in targets and prev_lang not in dimmed):
                 continue
             target = None
             if prev_lang and prev_lang in dimmed:

@@ -12,6 +12,53 @@ SESSION_DAYS = 30
 ASSET_V = hashlib.sha1("|".join(f"{f}:{os.path.getmtime(os.path.join(STATIC, f))}" for f in sorted(os.listdir(STATIC)))
                        .encode()).hexdigest()[:10]   # cache-busting for app.js / app.css
 
+def write_backup(app, stage):
+    """Pin each original while taking the SQLite snapshot. Compress without holding the worker lock."""
+    archive = os.path.join(stage, "backup.zip")
+    files = {name: os.path.join(stage, name) for name in ("config.json", "dimmarr.db")}
+    with app.cfg.lock:
+        shutil.copyfile(app.cfg.path, files["config.json"])
+    with app.db.lock:
+        app.db.c.execute("vacuum into ?", (files["dimmarr.db"],))
+        required = {os.path.relpath(path, app.config_dir): (json.loads(meta or "null") or {}).get("originalHash")
+                    for path, meta in app.db.q("select backup,meta from backups")}
+        for folder, _, names in os.walk(os.path.join(app.config_dir, "backups")):
+            for name in names:
+                src = os.path.join(folder, name)
+                if name.endswith(".tmp") or os.path.islink(src):
+                    continue
+                rel = os.path.relpath(src, app.config_dir)
+                dest = os.path.join(stage, rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                try:
+                    os.link(src, dest)
+                except OSError:
+                    shutil.copyfile(src, dest)
+                files[rel] = dest
+        if required.keys() - files.keys():
+            raise Api(409, "An original subtitle backup is missing. Check the backup folder before exporting.")
+
+    manifest = {}
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, path in files.items():
+            manifest[name] = engine.file_hash(path)
+            if required.get(name) and manifest[name] != required[name]:
+                raise Api(409, "An original subtitle backup is damaged. Check the backup folder before exporting.")
+            z.write(path, name)
+        z.writestr("manifest.json", json.dumps({"sha1": manifest}, sort_keys=True))
+    with zipfile.ZipFile(archive) as z:
+        if json.loads(z.read("manifest.json"))["sha1"] != manifest:
+            raise Api(500, "Backup manifest verification failed")
+        for name, digest in manifest.items():
+            with z.open(name) as f:
+                h = hashlib.sha1()
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+                if h.hexdigest() != digest:
+                    raise Api(500, "Backup verification failed")
+    return archive
+
+
 def hash_password(pw):
     salt = secrets.token_bytes(16)
     h = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 240000)
@@ -67,8 +114,14 @@ def make_handler(app):
         protocol_version = "HTTP/1.1"
         timeout = 60                       # idle / slow clients do not hold a thread forever
 
+        def log_request(self, code="-", size="-"):
+            # The default handler logs the raw request line, including webhook credentials.
+            path = getattr(self, "path", "").partition("?")[0]
+            log.debug("%s %s %s %s", self.client_address[0], self.command, path, code)
+
         def log_message(self, fmt, *args):
-            log.debug("%s %s", self.client_address[0], fmt % args)
+            # Even malformed request lines and client errors can include query parameters.
+            log.debug("%s HTTP handler message", self.client_address[0])
 
         # ---------------- helpers
         def ip(self):
@@ -309,29 +362,12 @@ def make_handler(app):
                     # written to a file and sent in pieces: with many overwritten subtitles it would not fit
                     # comfortably in the memory of a small machine
                     tmp = os.path.join(A.config_dir, "tmp"); os.makedirs(tmp, exist_ok=True)
-                    fd, zpath = tempfile.mkstemp(prefix="backup-", suffix=".zip", dir=tmp)
-                    os.close(fd)
-                    snap = zpath + ".db"
-                    try:
-                        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
-                            z.write(cfg.path, "config.json")
-                            with A.db.lock:
-                                A.db.c.execute("vacuum into ?", (snap,))
-                            z.write(snap, "dimmarr.db")
-                            bdir = os.path.join(A.config_dir, "backups")      # originals of overwritten subtitles
-                            for d, _, files in os.walk(bdir):
-                                for f in files:
-                                    if not f.endswith(".tmp"):
-                                        fp = os.path.join(d, f)
-                                        z.write(fp, os.path.relpath(fp, A.config_dir))
+                    with tempfile.TemporaryDirectory(prefix="export-", dir=tmp) as stage:
+                        zpath = write_backup(A, stage)
                         name = time.strftime("dimmarr_backup_%Y.%m.%d_%H.%M.%S.zip")
                         log.info("Backup downloaded")
                         return self.send_file(zpath, "application/zip",
                                               {"Content-Disposition": f'attachment; filename="{name}"'})
-                    finally:
-                        for p in (zpath, snap):
-                            if os.path.exists(p):
-                                os.remove(p)
                 if sub == "updates":
                     if method == "POST":
                         A.check_update()
@@ -446,9 +482,17 @@ def make_handler(app):
                     mode = b.get("mode", "missing")
                     if mode not in ("missing", "outdated", "all", "undo"):
                         raise Api(400, "mode must be missing, outdated, all or undo")
+                    selection = (langs, b.get("scope"), mode, b.get("kinds"), output)
                     if name == "masspreview":
-                        return self.send(200, {"count": len(A.mass_candidates(langs, b.get("scope"), mode, b.get("kinds")))})
-                    return self.send(200, {"queued": A.mass_apply(langs, b.get("scope"), mode, b.get("kinds"), output)})
+                        plan, _, token = A.mass_plan(*selection)
+                        return self.send(200, {"count": len(plan), "previewToken": token})
+                    if self.headers.get("X-Requested-With") == "Dimmarr" and not b.get("previewToken"):
+                        raise Api(409, "Refresh the Mass Apply preview before queuing.")
+                    try:
+                        queued = A.mass_apply(*selection, preview_token=b.get("previewToken"))
+                    except ValueError as e:
+                        raise Api(409, str(e))
+                    return self.send(200, {"queued": queued})
                 if name == "scan":
                     A.run_task("Library Scan")
                     return self.send(200, {"ok": True})
@@ -486,7 +530,7 @@ def make_handler(app):
                 if not A.in_library(p):
                     raise Api(400, "Not inside a library folder")
                 try:
-                    return self.send(200, engine.preview(p, q("lang"), cfg.data, A.db, A.config_dir))
+                    return self.send(200, engine.preview(p, q("lang"), A.effective_settings(), A.db, A.config_dir))
                 except engine.Skip as e:
                     raise Api(409, str(e))
 

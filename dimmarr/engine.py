@@ -1,6 +1,6 @@
 """The work itself: find original subtitles per language, measure scene brightness, write dimmed subtitles
 (embedded track or external file). The library file is only ever replaced atomically after verification."""
-import array, hashlib, json, logging, math, os, re, shutil, statistics, subprocess, tempfile, threading, time, zlib
+import array, hashlib, json, logging, math, os, re, secrets, shutil, statistics, subprocess, tempfile, threading, time, zlib
 
 from . import languages as L, mkv, pgs
 
@@ -29,9 +29,25 @@ def run(cmd, **kw):
 def sig(path):
     try:
         st = os.stat(path)
-        return f"{st.st_size}:{int(st.st_mtime)}:{st.st_ino}"
+        return f"{st.st_size}:{int(st.st_mtime)}:{st.st_ino}:{st.st_dev}:{st.st_mtime_ns}"
     except (FileNotFoundError, TypeError):
         return None
+
+def content_changed(path, digest, change_time):
+    """Check bytes when a sidecar's metadata changed, even if its size and mtime stayed the same."""
+    return bool(digest and os.stat(path).st_ctime_ns != change_time and file_hash(path) != digest)
+
+def matches_sig(saved, current):
+    """Read old three-field cache keys without invalidating the library on upgrade.
+    Never use the compatibility comparison to authorize a file replacement."""
+    return saved == current or bool(saved and current and saved.removeprefix("emb:").count(":") == 2
+                                    and current.startswith(saved + ":"))
+
+def _check_write(video, expected, is_playing):
+    if is_playing(video):
+        raise Skip("defer:playing")
+    if sig(video) != expected:
+        raise RuntimeError("video changed during processing")
 
 def slurp(path, mode="r"):
     with open(path, mode, **({} if "b" in mode else {"encoding": "utf-8"})) as f:
@@ -121,14 +137,14 @@ def _sidecar(d, f, base, cfg):
         return None
     ext = os.path.splitext(f)[1]
     toks = [t for t in f[len(base):len(f) - len(ext)].lower().split(".") if t]
-    ours = bool(cfg["externalSuffix"]) and cfg["externalSuffix"].lower() in toks
+    ours = bool(cfg["externalSuffix"] and toks and cfg["externalSuffix"].lower() == toks[-1])
     # grammar: <video>[.<language>][.<flags>...][.<our tag>].<ext>
     suffix = cfg["externalSuffix"].lower()
-    if toks == ["hi"]:                               # "video.hi.srt" = Hindi, not hearing impaired
-        toks = ["hindi"]
+    if toks and toks[0] == "hi":                     # first token = Hindi, after a language = hearing impaired
+        toks[0] = "hindi"
     lang = None
     if toks and toks[0] not in FLAG_TOKENS and toks[0] != suffix:
-        lang = L.normalize(toks[0])
+        lang = "und" if toks[0] == "und" else L.normalize(toks[0])
         if not lang:
             return None          # "Movie.Extended.en.srt" belongs to "Movie.Extended.mkv", not "Movie.mkv"
         toks = toks[1:]
@@ -148,7 +164,9 @@ def embedded(info, cfg):
                     "text": s.get("codec_name") in TEXT_CODECS, "picture": s.get("codec_name") == PICTURE_CODEC,
                     "forced": bool(s.get("disposition", {}).get("forced")),
                     "hi": is_hi(s), "default": bool(s.get("disposition", {}).get("default")),
-                    "ours": is_ours(s, cfg), "title": t.get("title", "")})
+                    "ours": is_ours(s, cfg), "title": t.get("title", ""),
+                    "backupId": t.get("dimmarr_backup"), "added": t.get("dimmarr_mode") == "added",
+                    "wasDefault": t.get("dimmarr_default") == "1"})
     return out
 
 def _original(x, cfg, mkv):
@@ -164,7 +182,7 @@ def available(video, info, cfg):
     for x in sidecars(video, cfg):
         if x["ours"] or (x["forced"] and cfg["skipForced"]):
             continue
-        if x["lang"] or cfg["includeUndetermined"]:
+        if x["lang"] not in (None, "und") or cfg["includeUndetermined"]:
             res.setdefault(x["lang"] or "und", {"ext": [], "emb": []})["ext"].append(x)
     for x in embedded(info, cfg) if info else []:
         if _original(x, cfg, video.lower().endswith(".mkv")):
@@ -441,7 +459,26 @@ def _fingerprint(path):
 
 def _luma_read(f):
     hdr, body = zlib.decompress(slurp(f, "rb")).split(b"\n", 1)
-    return json.loads(hdr), body
+    h = json.loads(hdr)
+    if (not isinstance(h, dict) or not isinstance(h.get("sigs"), list) or
+            not all(isinstance(s, str) for s in h["sigs"]) or
+            not isinstance(h.get("step"), (int, float)) or not 0 < h["step"] <= 1 or
+            not body or len(body) % 2):
+        raise ValueError("invalid brightness cache")
+    return h, body
+
+def _cached_luma(f):
+    try:
+        return _luma_read(f)
+    except FileNotFoundError:
+        return None
+    except (ValueError, zlib.error):
+        log.warning("Invalid brightness measurement, measuring again: %s", f)
+        try:
+            os.replace(f, f + ".bad")
+        except OSError:
+            pass
+        return None
 
 def _luma_write(f, h, body):
     tmp = f"{f}.{threading.get_ident()}.tmp"
@@ -463,17 +500,18 @@ def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0
         try:
             old = os.path.join(os.path.dirname(f), slurp(link).strip() + ".bin")
             h, body = _luma_read(old)
-            if vsig in h.get("sigs", []) and h.get("fp") and h["fp"] == _fingerprint(path):
+            if any(matches_sig(s, vsig) for s in h["sigs"]) and h.get("fp") and h["fp"] == _fingerprint(path):
                 _luma_write(f, dict(h, path=path), body)
                 spit(link, os.path.basename(f)[:-4])
                 log.info("  the video was renamed; its brightness measurement is kept")
                 os.remove(old)
         except (OSError, ValueError, zlib.error):
             pass                       # gone meanwhile (another worker took it) or unreadable: measure
-    if os.path.exists(f):
-        h, body = _luma_read(f)
+    cached = _cached_luma(f)
+    if cached:
+        h, body = cached
         ys = array.array("H"); ys.frombytes(body)
-        if vsig not in h.get("sigs", []):
+        if not any(matches_sig(s, vsig) for s in h["sigs"]):
             log.info("  video was replaced since it was measured, measuring again")
         elif not h.get("whole") and len(ys) >= 40 and len(set(ys[:len(ys) // 10])) == 1:
             # versions before 0.2.1 could lose everything before a change of picture format and fill the hole
@@ -497,8 +535,9 @@ def load_or_measure(path, v, cfg, state_dir, vsig, measure_ok=True, duration=0.0
 def luma_add_sig(path, v, cfg, state_dir, new_sig):
     """our own remux keeps the picture: the measurement stays valid for the new file"""
     f = _luma_file(path, v, cfg, state_dir)
-    if os.path.exists(f) and new_sig:
-        h, body = _luma_read(f)
+    cached = _cached_luma(f)
+    if cached and new_sig:
+        h, body = cached
         h["sigs"] = (h.get("sigs", []) + [new_sig])[-10:]
         h["fp"] = _fingerprint(path)       # our remux changed the file's first and last bytes
         _luma_write(f, h, body)
@@ -826,6 +865,26 @@ class Result:
 def ext_out_path(video, lang, cfg):
     return f"{os.path.splitext(video)[0]}.{lang}.{cfg['externalSuffix']}.{cfg['outputFormat']}"
 
+def previous_output(video, lang, cfg, track):
+    """Locate a recorded sidecar, including after a change of format or file tag."""
+    stats = track.get("stats") or {}
+    if stats.get("output") != "external" or not track.get("colored_hash"):
+        return None
+    name = stats.get("outputFile")
+    stem = os.path.splitext(os.path.basename(video))[0]
+    if name and os.path.basename(name) == name and name.startswith(f"{stem}.{lang}."):
+        return os.path.join(os.path.dirname(video), name)
+    # Older records predate outputFile. Only accept an exact match to our rendered bytes.
+    for fmt in RENDER:
+        path = ext_out_path(video, lang, dict(cfg, outputFormat=fmt))
+        if os.path.isfile(path) and file_hash(path) == track["colored_hash"]:
+            return path
+    return ext_out_path(video, lang, cfg)
+
+def _check_output(path, expected):
+    if os.path.lexists(path) and (not expected or os.path.islink(path) or file_hash(path) != expected):
+        raise RuntimeError(f"Subtitle already exists or was edited, leaving it alone: {os.path.basename(path)}")
+
 def ext_format(path):
     """subtitle format of a file name: srt / ass / vtt"""
     e = os.path.splitext(path)[1].lower().lstrip(".")
@@ -834,22 +893,40 @@ def ext_format(path):
 def backup_dir(state_dir, video):
     return os.path.join(state_dir, "backups", hashlib.sha1(video.encode()).hexdigest()[:20])
 
-def remove_backup(db, video, b):
-    """forget one backup record and delete its file (and the folder when it is empty)"""
-    db.drop_backup(video, b["lang"])
+def _delete_backup_file(path):
+    if not path:
+        return
     try:
-        if b.get("backup") and os.path.exists(b["backup"]):
-            os.remove(b["backup"])
-        os.rmdir(os.path.dirname(b["backup"]))
+        os.remove(path)
+        os.rmdir(os.path.dirname(path))
     except OSError:
         pass
 
+def remove_backup(db, video, b):
+    """A housekeeping snapshot may be stale after a move or a replacement."""
+    with db.lock:
+        current = db.backups(video).get(b["lang"])
+        if current and current["backup"] == b["backup"] and current["orphaned"] == b["orphaned"]:
+            db.drop_backup(video, b["lang"])
+            _delete_backup_file(b["backup"])
+
 def file_hash(path):
+    """A read error is never proof that another file has taken the original's place."""
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+def verify_backup(b):
+    path = b["backup"]
     try:
-        with open(path, "rb") as f:
-            return hashlib.sha1(f.read()).hexdigest()
-    except OSError:
-        return None
+        digest = file_hash(path) if path else None
+    except OSError as e:
+        raise RuntimeError(f"[{b['lang']}] original subtitle backup unavailable, keeping current subtitle") from e
+    if not digest or digest != (b["meta"] or {}).get("originalHash", digest):
+        raise RuntimeError(f"[{b['lang']}] original subtitle backup damaged, keeping current subtitle")
+    return digest
 
 def _ours_now(path, b):
     """is the file at path still the dimmed file Dimmarr wrote for backup b (same file, or a copy of it)?"""
@@ -858,22 +935,17 @@ def _ours_now(path, b):
     if not cur:
         return None
     if not meta.get("whash"):              # records without a content hash: the file identity only
-        return cur if cur in (b["written"], meta.get("prevWritten")) else None
+        return cur if any(matches_sig(s, cur) for s in (b["written"], meta.get("prevWritten"))) else None
     h = file_hash(path)                    # the content decides: an edit in the same second is not ours
     return cur if h and h in (meta.get("whash"), meta.get("prevWhash")) else None
 
 def live_backups(video, db, ours_by_lang, is_mkv, replaced=None):
-    """backups that stand for what is in the library. A backup is removed only when it is clearly not needed:
-    the file at its place is a new original (Bazarr replaced it) or the video no longer has Dimmarr's track.
-    replaced: collects languages whose overwritten file was replaced by a new original (overwritten again)."""
+    """Only retire superseded originals after the replacement is safely backed up."""
     live = {}
     for lang, b in db.backups(video).items():
         if b.get("orphaned"):
             continue
-        if not (b["backup"] and os.path.exists(b["backup"])):
-            log.warning("  [%s] the backup of the original subtitle is missing (%s)", lang, b["backup"])
-            db.drop_backup(video, lang)
-            continue
+        verify_backup(b)
         if b["kind"] == "ext":
             if not (b["orig"] and os.path.exists(b["orig"])):
                 continue                   # moved or deleted: kept until the video is deleted (can be relinked)
@@ -888,20 +960,54 @@ def live_backups(video, db, ours_by_lang, is_mkv, replaced=None):
                 continue
             if replaced is not None:
                 replaced.add(lang)
-            log.info("  [%s] %s is a new subtitle; the backup of the one Dimmarr overwrote is no longer needed",
-                     lang, os.path.basename(b["orig"]))
-            remove_backup(db, video, b)
+            log.info("  [%s] external subtitle changed, retaining the backup until the next successful write", lang)
         elif is_mkv and ours_by_lang.get(lang):
+            ids = {x["backupId"] for x in ours_by_lang[lang] if x["backupId"]}
+            saved_id = (b["meta"] or {}).get("id")
+            if (ids and ids != {saved_id}) or any(x["added"] for x in ours_by_lang[lang]):
+                raise RuntimeError(f"[{lang}] embedded replacement does not match its backup")
             live[lang] = b
-        else:
-            log.info("  [%s] the video no longer has Dimmarr's track; the backup of the original is no longer needed", lang)
-            remove_backup(db, video, b)
     return live
+
+def _legacy_hashes(video, stream, lang, state_dir):
+    """FFmpeg writes an extra blank line after the last SRT cue on extraction."""
+    with tempfile.TemporaryDirectory(dir=state_dir) as tmp:
+        src = _extract_track(video, stream, lang, tmp, [])
+        data = slurp(src, "rb")
+        hashes = {hashlib.sha1(data).hexdigest()}
+        if src.endswith(".srt"):
+            hashes.add(hashlib.sha1(data.rstrip(b"\r\n") + b"\n").hexdigest())
+        return hashes
+
+def _legacy_backup(video, streams, lang, current, db, state_dir):
+    """A pre-ID backup can follow a rename only with matching file identity and subtitle bytes."""
+    if len(streams) != 1 or streams[0]["added"]:
+        return None
+    if current and not current["orphaned"]:
+        if current["kind"] != "emb":
+            return None
+        track = db.tracks(video).get(lang, {})
+        meta = current["meta"] or {}
+        expected = track.get("colored_hash") or meta.get("outputHash")
+        if not meta.get("id") and matches_sig((track.get("stats") or {}).get("vsig"), sig(video)):
+            return current
+        if expected and expected in _legacy_hashes(video, streams[0], lang, state_dir):
+            return current
+        raise RuntimeError(f"[{lang}] could not verify the older replacement track")
+    candidates = [b for b in db.embedded_backups(lang) if not (b["meta"] or {}).get("id")
+                  and matches_sig((b["meta"] or {}).get("videoSig"), sig(video))]
+    if not candidates:
+        return None
+    hashes = _legacy_hashes(video, streams[0], lang, state_dir)
+    matches = [b for b in candidates if b["meta"].get("outputHash") in hashes]
+    if len(matches) != 1:
+        raise RuntimeError(f"[{lang}] no unique matching original for the older track")
+    return matches[0]
 
 def relink_backups(video, avail, ours_by_lang, db, state_dir):
     """Dimmarr's own overwritten files must never be taken for originals. A subtitle whose content is one Dimmarr
     wrote takes that backup along (file moved to Subs, folder moved outside Sonarr/Radarr, video back at its path);
-    a video with Dimmarr's track but no backup takes an orphaned backup of the same file size and language."""
+    an embedded replacement must match the ID stored in the MKV. File size alone is ambiguous."""
     have = db.backups(video)
     for lang, xs in list(avail.items()):
         for x in list(xs["ext"]):
@@ -909,7 +1015,11 @@ def relink_backups(video, avail, ours_by_lang, db, state_dir):
             match = [b for b in db.backups_by_hash(h) if b["kind"] == "ext"] if h else []
             if not match:
                 continue
-            b = next((m for m in match if m["path"] == video and m["lang"] == lang), match[0])
+            b = next((m for m in match if m["path"] == video and m["lang"] == lang), None)
+            if not b:
+                if len({verify_backup(m) for m in match}) != 1:
+                    raise RuntimeError(f"[{lang}] several different originals match this file")
+                b = match[0]
             cur = have.get(lang)
             if b["path"] == video and b["lang"] == lang and not b["orphaned"] and b["orig"] == x["path"]:
                 continue                   # its own, already in place
@@ -917,38 +1027,58 @@ def relink_backups(video, avail, ours_by_lang, db, state_dir):
                     cur["orig"] and os.path.exists(cur["orig"]) and cur["orig"] != x["path"]:
                 xs["ext"].remove(x)        # another file of this language is the overwritten one: ignore this copy
                 continue
-            if not b["orphaned"] and b["path"] != video and b["orig"] and os.path.exists(b["orig"]) \
-                    and os.path.exists(b["backup"]):   # a copy: the first one keeps its backup, this one gets its own
-                bk = _store_backup(state_dir, video, lang, b["backup"], os.path.basename(x["path"]))
-            else:
-                db.drop_backup(b["path"], b["lang"])
-                bk = b["backup"]
-            db.put_backup(video, lang, "ext", x["path"], bk, b["meta"], sig(x["path"]))
+            with db.lock:
+                verify_backup(b)
+                if not b["orphaned"] and b["path"] != video and b["orig"] and os.path.exists(b["orig"]):
+                    bk = _store_backup(state_dir, video, lang, b["backup"], os.path.basename(x["path"]))
+                else:
+                    db.drop_backup(b["path"], b["lang"])
+                    bk = b["backup"]
+                db.put_backup(video, lang, "ext", x["path"], bk, b["meta"], sig(x["path"]))
             have[lang] = db.backups(video)[lang]
             log.info("  [%s] %s is a file Dimmarr dimmed; its original is in the backups", lang, os.path.basename(x["path"]))
-    try:
-        size = os.path.getsize(video)
-    except OSError:
-        return
-    for lang in ours_by_lang:
-        if lang in have and not have[lang]["orphaned"]:
-            continue
-        for b in db.orphaned_backups():
-            if b["kind"] == "emb" and b["lang"] == lang and (b["meta"] or {}).get("vsize") == size:
-                db.drop_backup(b["path"], b["lang"])
-                db.put_backup(video, lang, "emb", None, b["backup"], b["meta"], None)
-                log.info("  [%s] found the original track of this video in the backups (it was moved)", lang)
-                break
+    # A size alone can identify several films. A replacement has its own ID inside the MKV.
+    for lang, streams in ours_by_lang.items():
+        ids = {x["backupId"] for x in streams if x["backupId"]}
+        cur = have.get(lang)
+        if ids:
+            if cur and not cur["orphaned"] and ids == {(cur["meta"] or {}).get("id")}:
+                continue
+            if len(ids) != 1 or (cur and not cur["orphaned"]):
+                raise RuntimeError(f"[{lang}] conflicting embedded backup identities")
+            matches = [b for b in db.embedded_backups(lang) if (b["meta"] or {}).get("id") in ids]
+            if not matches or len({b["meta"].get("originalHash") for b in matches}) != 1:
+                raise RuntimeError(f"[{lang}] embedded replacement has no matching original backup")
+            b = matches[0]
+        else:
+            b = _legacy_backup(video, streams, lang, cur, db, state_dir)
+            if not b or (b is cur and not b["orphaned"]):
+                continue
+        with db.lock:
+            if b != db.backups(b["path"]).get(lang):
+                raise Skip("defer:backup moved during processing")
+            verify_backup(b)
+            bk = b["backup"]
+            if b["path"] != video and os.path.exists(b["path"]):
+                bk = _store_backup(state_dir, video, lang, bk, "track." + b["meta"]["format"])
+            else:
+                db.drop_backup(b["path"], lang)
+            db.put_backup(video, lang, "emb", None, bk, b["meta"], None)
+
 
 def _store_backup(state_dir, video, lang, src, name):
     d = backup_dir(state_dir, video)
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f"{lang}-", suffix=".tmp", dir=d)
     os.close(fd)
-    shutil.copyfile(src, tmp)
-    dst = tmp[:-4] + "-" + name           # a new name every time: an earlier backup is never overwritten
-    os.rename(tmp, dst)
-    return dst
+    try:
+        shutil.copyfile(src, tmp)
+        dst = tmp[:-4] + "-" + name
+        os.rename(tmp, dst)
+        return dst
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 def _ours_by_lang(emb):
     """Dimmarr's own tracks inside the video, per language"""
@@ -1135,6 +1265,24 @@ def misplaced(video, info, cfg):
     lag = dict(zip(subs, lags))
     return {x["lang"] or "und" for x in embedded(info, cfg) if x["ours"] and lag[x["index"]] > MISPLACED_SECONDS}
 
+def source_identity(avail, lang, cfg, vsig):
+    pick = pick_source(avail[lang], cfg) if lang in avail else None
+    if not pick:
+        return None
+    kind, x = pick
+    return "emb:" + vsig if kind == "emb" else "ext:" + file_hash(x["path"])
+
+def still_undone(track, avail, lang, cfg, vsig, own_sig):
+    if track.get("status") != "undone":
+        return False
+    previous = (track.get("stats") or {}).get("undoSource")
+    now = source_identity(avail, lang, cfg, vsig)
+    if not now or now == previous:
+        return True
+    if previous is None and "undoSource" not in (track.get("stats") or {}):
+        return True                       # older Undo records had no source identity
+    return now.startswith("emb:") and matches_sig(own_sig, vsig)
+
 def process(video, cfg, db, state_dir, **kw):
     """returns Result; raises Skip (nothing to do / not now) or RuntimeError (failed, library untouched).
     job_langs: only these languages; force: also what looks up to date; style_fp: the style settings' fingerprint
@@ -1150,14 +1298,15 @@ def process(video, cfg, db, state_dir, **kw):
         return _process(video, cfg, db, state_dir, **kw)
 
 def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=lambda p: False, style_fp="",
-             output=None, settle=True):
+             output=None, settle=True, automatic=False, excluded=()):
     res = Result()
     if not os.path.exists(video):
         raise Skip("file not found")
     st = os.stat(video)
     vsig0 = sig(video)
     known = db.file(video)
-    own_sig = ((known or {}).get("info") or {}).get("ownSig")     # signature of the file Dimmarr itself wrote
+    own_sig = ((known or {}).get("info") or {}).get("ownSig")
+    own_sig = vsig0 if matches_sig(own_sig, vsig0) else None
     age = time.time() - st.st_mtime          # negative = mtime in the future (some libraries have those)
     if settle and 0 <= age < cfg["settleSeconds"] and own_sig != vsig0:
         raise Skip("defer:recently modified")
@@ -1170,10 +1319,10 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
     avail = available(video, info, cfg)
     is_mkv = video.lower().endswith(".mkv")
     # can a track be added or replaced? Not in an MKV that ffmpeg could not copy exactly the last time (see _mux)
-    no_rewrite = ((known or {}).get("info") or {}).get("noRewrite") == vsig0
+    no_rewrite = matches_sig(((known or {}).get("info") or {}).get("noRewrite"), vsig0)
     rewritable = is_mkv and not no_rewrite
     finfo = {"video": video_label(v), "duration": float(info["format"].get("duration") or 0),
-             "ownSig": own_sig if own_sig == vsig0 else None, "embLangs": emb_langs(video, info, cfg),
+             "ownSig": own_sig, "embLangs": emb_langs(video, info, cfg), "pictureOnly": picture_only(video, info, cfg),
              "embFor": emb_rules(cfg), "noRewrite": vsig0 if no_rewrite else None}
     req_mode = output or cfg["outputMode"]
     if req_mode not in OUTPUTS:
@@ -1191,7 +1340,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             if not avail[lang]["ext"] and not avail[lang]["emb"]:
                 del avail[lang]
     db.put_file(video, vsig0, finfo, sorted(set(avail) | set(bks)))
-    langs = [l for l in set(avail) | set(bks) if wanted(l, cfg, job_langs)]
+    langs = [l for l in set(avail) | set(bks) if l not in excluded and wanted(l, cfg, job_langs)]
     if not langs:
         raise Skip("no subtitles in the selected languages")
     ext_cfg = dict(cfg)
@@ -1219,8 +1368,16 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
         except BaseException as e:
             measuring["error"] = e
         measuring["seconds"] = round(time.time() - tm, 1)
+    current_lang = None
     try:
         for lang in sorted(langs):
+            current_lang = lang
+            p = prev.get(lang, {})
+            if automatic and still_undone(p, avail, lang, cfg, vsig0, own_sig):
+                continue
+            old_out = previous_output(video, lang, cfg, p)
+            if old_out:
+                _check_output(old_out, p.get("colored_hash"))
             b = bks.get(lang)
             ow = None                  # overwrite: {"kind": "ext", "orig"} or {"kind": "emb", "meta"}
             extract_to = None
@@ -1253,7 +1410,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                     emb_index = x["index"]
                 if rewritable and ours_by_lang.get(lang):
                     mode = "embedded"
-                elif os.path.exists(ext_out_path(video, lang, ext_cfg)):
+                elif old_out or os.path.lexists(ext_out_path(video, lang, ext_cfg)):
                     mode = "external"
                 elif lang in replaced:
                     mode = "overwrite"
@@ -1287,31 +1444,42 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                     res.events.append((lang, "skipped", {"reason": why, "source": desc}))
                     db.put_track(video, lang, src=desc, ssig=ssig, status="skipped", style=style_fp, err=why)
                     continue
-            p = prev.get(lang, {})
             if mode == "embedded":
                 have_out = bool(ours_by_lang.get(lang))
                 title_ok = any(o["title"] == render_title(cfg, lang) for o in ours_by_lang.get(lang, []))
             elif mode == "external":
-                have_out = title_ok = os.path.exists(ext_out_path(video, lang, lcfg))
+                target = ext_out_path(video, lang, lcfg)
+                _check_output(target, p.get("colored_hash") if old_out == target else None)
+                have_out = title_ok = os.path.exists(target)
             else:
                 have_out = title_ok = b is not None
-            same_video = (p.get("stats") or {}).get("vsig") == vsig0
-            if not force and not extract_to and have_out and title_ok and p.get("ssig") == ssig \
-                    and p.get("style") == style_fp and p.get("status") == "done" and same_video:
+            recorded = p.get("stats") or {}
+            same_video = matches_sig(recorded.get("vsig"), vsig0)
+            if (not force and not extract_to and have_out and title_ok and matches_sig(p.get("ssig"), ssig)
+                    and p.get("style") == style_fp and p.get("status") == "done" and same_video
+                    and not (src_file and content_changed(src_file, recorded.get("sourceHash"), recorded.get("sourceChange")))):
                 continue
-            if "thread" not in measuring:
-                measuring["thread"] = threading.Thread(target=measure_now, daemon=True)
-                measuring["thread"].start()
             if src_file is None:
+                if "thread" not in measuring:
+                    measuring["thread"] = threading.Thread(target=measure_now, daemon=True)
+                    measuring["thread"].start()
                 src_file = _extract_track(video, x, lang, tmpdir, temp_files)
+            source_hash = file_hash(src_file)
             cues = load_cues(src_file, cfg, tmpdir, lang)
+            if b:
+                count = (b["meta"] or {}).get("cueCount", (p.get("stats") or {}).get("lines"))
+                if count is not None and count != len(cues):
+                    raise RuntimeError(f"[{lang}] backup cue count changed")
             if len(cues) < cfg["minCues"]:
                 res.events.append((lang, "skipped", {"reason": f"only {len(cues)} lines", "source": desc}))
                 db.put_track(video, lang, src=desc, ssig=ssig, status="skipped", style=style_fp,
                              err=f"only {len(cues)} lines")
                 continue
             if luma is None:
-                measuring["thread"].join()
+                if "thread" in measuring:
+                    measuring["thread"].join()
+                else:
+                    measure_now()
                 if "error" in measuring:
                     raise measuring["error"]
                 luma, measure_s = measuring["luma"], measuring["seconds"]
@@ -1328,6 +1496,13 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             stats = {"lines": len(rows), "bright": sum(l_ == hi_ for l_ in lv), "darkest": sum(l_ <= lo + 5 for l_ in lv),
                      "source": desc, "kind": kind, "cached": cached, "last_end": max(b_ for _, b_, _ in cues), "vsig": vsig0,
                      "output": mode, "duration": finfo["duration"], "measureSeconds": None if cached else measure_s}
+            if mode == "external":
+                stats["outputFile"] = os.path.basename(target)
+                if have_out:
+                    stats["outputChange"] = os.stat(target).st_ctime_ns
+            if desc == "external" and mode != "overwrite":
+                stats["sourceHash"] = source_hash
+                stats["sourceChange"] = os.stat(src_file).st_ctime_ns
             unchanged = have_out and title_ok and p.get("colored_hash") == chash and not extract_to
             if unchanged and (mode == "embedded" or (ow or {}).get("kind") == "emb"):     # a track inside the video
                 if misplaced_langs is None:
@@ -1341,31 +1516,40 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                 continue
             plan.append({"lang": lang, "mode": mode, "ow": ow, "backup": b, "fmt": lcfg["outputFormat"],
                          "colored": colored, "chash": chash, "ssig": ssig, "desc": desc, "stats": stats,
-                         "src_file": src_file, "extract_src": src_file if extract_to else None, "extract_to": extract_to,
+                         "src_file": src_file, "sourceHash": source_hash, "old_out": old_out,
+                         "extract_src": src_file if extract_to else None, "extract_to": extract_to,
                          "emb_index": emb_index, "hi": hi, "src_default": src_default})
+        current_lang = None
         if not plan:
             if not res.events:
                 raise Skip("up to date")
             return res
         if sig(video) != vsig0:
             raise RuntimeError("video changed during processing")
-        # the originals first: nothing is replaced before its backup file and record exist. A record that ends up
-        # not matching the library (the run failed) is cleaned up by live_backups(), never the other way round.
+        # Preserve the original before committing a replacement. Roll back prepared records on failure.
         for pl in plan:
             if pl["mode"] == "overwrite" and not pl["backup"]:
                 o = pl["ow"]
                 name = os.path.basename(o["orig"]) if o["kind"] == "ext" else f"track.{o['meta'].get('format', 'srt')}"
                 pl["new_backup"] = _store_backup(state_dir, video, pl["lang"], pl["src_file"], name)
+                if file_hash(pl["new_backup"]) != pl["sourceHash"]:
+                    raise RuntimeError(f"[{pl['lang']}] original changed while backing up")
                 if o["kind"] == "emb":
+                    o["meta"].update(id=secrets.token_hex(16), originalHash=pl["sourceHash"],
+                                     cueCount=pl["stats"]["lines"])
+                    pl["prior"] = db.backups(video).get(pl["lang"])
                     db.put_backup(video, pl["lang"], "emb", None, pl["new_backup"], o["meta"], None)
+            elif pl["backup"] and pl["ow"]["kind"] == "emb" and not pl["ow"]["meta"].get("id"):
+                # Upgrade a legacy backup the next time its track actually needs rewriting.
+                pl["prior"] = pl["backup"]
+                meta = pl["ow"]["meta"] = dict(pl["backup"]["meta"] or {})
+                meta.update(id=secrets.token_hex(16), originalHash=pl["sourceHash"], cueCount=pl["stats"]["lines"])
+                db.put_backup(video, pl["lang"], "emb", None, pl["backup"]["backup"], meta, None)
         emb_plan = [pl for pl in plan if pl["mode"] == "embedded" or (pl["ow"] or {}).get("kind") == "emb"]
         if emb_plan:
             try:
-                out_sig = _remux(video, info, emb, emb_plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_files)
+                out_sig = _remux(video, info, emb, emb_plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_files, is_playing)
             except Exception as e:
-                for pl in plan:            # backups of files that are not going to be replaced after all
-                    if pl.get("new_backup") and pl["ow"]["kind"] == "ext":
-                        os.remove(pl["new_backup"])
                 if isinstance(e, CannotRewrite):
                     db.put_file(video, vsig0, dict(finfo, noRewrite=vsig0), sorted(set(avail) | set(bks)))
                 raise
@@ -1374,12 +1558,28 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             for b in db.backups(video).values():
                 if b["kind"] == "emb" and not b["orphaned"]:
                     db.put_backup(video, b["lang"], "emb", None, b["backup"], dict(b["meta"] or {}, vsize=vsize), None)
+        expected_video = out_sig if res.remuxed else vsig0
         for pl in plan:
-            lang = pl["lang"]
+            current_lang = lang = pl["lang"]
+            old_out = pl["old_out"]
+            previous_hash = prev.get(lang, {}).get("colored_hash")
             if pl["mode"] == "external":
                 outp = ext_out_path(video, lang, ext_cfg)
-                existed = os.path.exists(outp)
-                os.replace(_write_beside(outp, pl["colored"], st, 0o644, temp_files), outp)
+                if file_hash(pl["src_file"]) != pl["sourceHash"]:
+                    raise RuntimeError(f"[{lang}] subtitle changed while processing")
+                tmp = _write_beside(outp, pl["colored"], st, 0o644, temp_files)
+                _check_write(video, expected_video, is_playing)
+                existed = os.path.lexists(outp)
+                if existed and outp == old_out:
+                    commit(tmp, outp, (sig(outp), previous_hash))
+                elif not publish_new(tmp, outp):
+                    raise RuntimeError(f"[{lang}] another file appeared at the subtitle path")
+                if sig(video) != expected_video:
+                    # Only retract the copy we just published. Never remove a concurrent edit.
+                    if not existed:
+                        commit(None, outp, (sig(outp), pl["chash"]))
+                    raise RuntimeError("video changed while publishing its subtitle")
+                pl["stats"]["outputChange"] = os.stat(outp).st_ctime_ns
                 res.targets[lang] = {"file": os.path.basename(outp), "new": not existed}
             elif pl["mode"] == "overwrite" and pl["ow"]["kind"] == "ext":
                 orig = pl["ow"]["orig"]
@@ -1387,30 +1587,44 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                 tmp = _write_beside(orig, pl["colored"], ost, ost.st_mode & 0o777, temp_files)
                 written, whash = sig(tmp), file_hash(tmp)      # a rename keeps inode, size and mtime
                 old = pl["backup"]
-                meta = dict((old or {}).get("meta") or {"hi": pl["hi"]}, whash=whash)
+                meta = dict((old or {}).get("meta") or {"hi": pl["hi"]}, whash=whash,
+                            originalHash=pl["sourceHash"], cueCount=pl["stats"]["lines"])
                 if old:                    # until the swap is done, the file there is still the previous output
                     meta.update(prevWritten=old["written"], prevWhash=(old["meta"] or {}).get("whash"))
-                db.put_backup(video, lang, "ext", orig, old["backup"] if old else pl["new_backup"], meta, written)
-                try:                       # never over a file Bazarr wrote in the meantime (it would be lost)
-                    commit(tmp, orig, pl["ssig"])
-                except RuntimeError:
-                    raise RuntimeError(f"[{lang}] {os.path.basename(orig)} changed during processing")
+                backup = old["backup"] if old else pl["new_backup"]
+                if file_hash(backup) != pl["sourceHash"]:
+                    raise RuntimeError(f"[{lang}] original backup changed while processing")
+                _check_write(video, expected_video, is_playing)
+                prior = db.backups(video).get(lang)
+                db.put_backup(video, lang, "ext", orig, backup, meta, written)
+                try:
+                    digest = (old["meta"] or {}).get("whash") if old else pl["sourceHash"]
+                    commit(tmp, orig, (pl["ssig"], digest))
+                except Exception:
+                    if prior:
+                        db.put_backup(video, lang, prior["kind"], prior["orig"], prior["backup"],
+                                      prior["meta"], prior["written"])
+                    else:
+                        db.drop_backup(video, lang)
+                    raise
+                if prior and prior["backup"] != backup:
+                    with db.lock:
+                        _delete_backup_file(prior["backup"])
                 pl["written"] = written
                 res.targets[lang] = {"file": os.path.basename(orig)}
             elif pl["mode"] == "embedded":
                 res.targets[lang] = {"title": render_title(cfg, lang)}
-                if pl["fmt"] == "sup":         # pictures took over from a text original that is gone: its dimmed
-                    for fmt in RENDER:         # file would be a second, outdated dimmed subtitle
-                        old = ext_out_path(video, lang, dict(cfg, outputFormat=fmt))
-                        if os.path.exists(old):
-                            os.remove(old)
+            if old_out and os.path.lexists(old_out) and (pl["mode"] != "external" or old_out != outp):
+                _check_write(video, expected_video, is_playing)
+                commit(None, old_out, (sig(old_out), previous_hash))
+        current_lang = None
         new_sig = sig(video)
-        if res.remuxed and new_sig != out_sig:
-            raise RuntimeError("the video was replaced right after Dimmarr wrote it; it will be checked again")
+        if new_sig != expected_video:
+            raise RuntimeError("video was replaced during processing, check again")
         if res.remuxed:
             luma_add_sig(video, v, cfg, state_dir, new_sig)
             info2 = probe(video)
-            finfo.update(ownSig=new_sig, embLangs=emb_langs(video, info2, cfg))
+            finfo.update(ownSig=new_sig, embLangs=emb_langs(video, info2, cfg), pictureOnly=picture_only(video, info2, cfg))
             avail2 = available(video, info2, cfg)
             db.put_file(video, new_sig, finfo, sorted(set(avail2) | set(bks) |
                                                      {pl["lang"] for pl in plan if pl["mode"] == "overwrite"}))
@@ -1436,6 +1650,24 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             res.events.append((lang, "processed", pl["stats"]))
             res.select.append(lang)
         return res
+    except Exception as e:
+        if current_lang and hasattr(e, "__dict__"):
+            e.dimmarr_lang = current_lang
+        # Only roll back a prepared embedded backup if the old MKV is still in place.
+        if not res.remuxed and sig(video) == vsig0:
+            with db.lock:
+                for pl in plan:
+                    if "prior" not in pl:
+                        continue
+                    prior = pl["prior"]
+                    if prior:
+                        db.put_backup(video, pl["lang"], prior["kind"], prior["orig"], prior["backup"],
+                                      prior["meta"], prior["written"])
+                    else:
+                        db.drop_backup(video, pl["lang"])
+                    if pl.get("new_backup"):
+                        _delete_backup_file(pl["new_backup"])
+        raise
     finally:
         if "thread" in measuring:
             measuring["thread"].join()         # never leave a measurement running behind a finished job
@@ -1443,7 +1675,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             if f and os.path.exists(f):
                 os.remove(f)
 
-def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
+def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False, excluded=()):
     """take Dimmarr's work out of one video: dimmed files and tracks are removed, overwritten originals restored.
     Originals that embedded mode moved to external files stay where they are (they are the untouched originals)."""
     res = Result()
@@ -1457,11 +1689,27 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
     v = video_stream(info)
     is_mkv = video.lower().endswith(".mkv")
     def mine(lang):
-        return not job_langs or "all" in job_langs or lang in job_langs
+        return lang not in excluded and (not job_langs or "all" in job_langs or lang in job_langs)
     emb = embedded(info, cfg)
     ours_by_lang = _ours_by_lang(emb)
-    relink_backups(video, available(video, info, cfg), ours_by_lang, db, state_dir)
+    avail = available(video, info, cfg)
+    relink_backups(video, avail, ours_by_lang, db, state_dir)
     bks = {l: b for l, b in live_backups(video, db, ours_by_lang, is_mkv).items() if mine(l)}
+    tracks = db.tracks(video)
+    for lang, xs in ours_by_lang.items():
+        if not mine(lang) or (bks.get(lang) or {}).get("kind") == "emb":
+            continue
+        mode = (tracks.get(lang, {}).get("stats") or {}).get("output")
+        if (any(x["backupId"] for x in xs) or mode == "overwrite" or
+                (not all(x["added"] for x in xs) and lang not in avail and mode != "embedded")):
+            raise RuntimeError(f"[{lang}] no verified original for this track, leaving it alone")
+    files = {}
+    for lang, track in tracks.items():
+        if mine(lang):
+            path = previous_output(video, lang, cfg, track)
+            if path and os.path.lexists(path):
+                _check_output(path, track["colored_hash"])
+                files[lang] = (path, sig(path), track["colored_hash"])
     done = set()
     # embedded: drop Dimmarr's tracks, put overwritten originals back
     drop = [x["index"] for l, xs in ours_by_lang.items() if mine(l) for x in xs]
@@ -1471,14 +1719,25 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
     try:
         if drop and is_mkv:
             last_end = 0.0
+            originals = {}
             for b in adds:
                 cues = load_cues(b["backup"], cfg, tmpdir, b["lang"])
+                recorded = (tracks.get(b["lang"], {}).get("stats") or {}).get("lines")
+                count = (b["meta"] or {}).get("cueCount", recorded)
+                if not cues or (count is not None and len(cues) != count):
+                    raise RuntimeError(f"[{b['lang']}] incomplete original backup")
+                originals[b["lang"]] = cues
                 last_end = max([last_end] + [e for _, e, _ in cues])
             out = tmp_beside(video, ".dimmarr.tmp.mkv")
             temp_files.append(out)
             cmd = _remux_cmd(video, info, drop, [(b["backup"], (b["meta"] or {}).get("format", "srt")) for b in adds],
                              _read_pictures(video, info, tmpdir, temp_files))
-            first_new = sum(1 for x in emb if x["index"] not in drop)
+            kept = [x for x in emb if x["index"] not in drop]
+            first_new = len(kept)
+            if not any(x["ours"] and x["default"] for x in kept):
+                for oi, x in enumerate(kept):
+                    if x["wasDefault"]:
+                        cmd += [f"-disposition:s:{oi}", "+default", f"-metadata:s:s:{oi}", "DIMMARR_DEFAULT="]
             for k, b in enumerate(adds):
                 oi, meta = first_new + k, b["meta"] or {}
                 cmd += [f"-metadata:s:s:{oi}", f"language={L.code3(b['lang'])}",
@@ -1487,14 +1746,28 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
                 cmd += [f"-disposition:s:{oi}", "+".join(flags) or "0"]
             cmd.append(out)
             _mux(cmd)
-            verify(info, probe(out), len(drop), len(adds), last_end)
+            restored = probe(out)
+            verify(info, restored, len(drop), len(adds), last_end)
             _in_place(out)
-            if sig(video) != vsig0:
-                raise RuntimeError("video changed during processing")
+            for b, stream in zip(adds, embedded(restored, cfg)[first_new:]):
+                lang = b["lang"]
+                f = _extract_track(out, stream, lang, tmpdir, temp_files)
+                actual = load_cues(f, cfg, tmpdir, lang)
+                expected = originals[lang]
+                if ((stream["lang"] or "und") != lang or len(actual) != len(expected) or
+                        any(abs(a - x) > .011 or abs(z - y) > .011 or text != body
+                            for (a, z, text), (x, y, body) in zip(expected, actual))):
+                    raise RuntimeError(f"[{lang}] restored subtitle differs from the original")
+                verify_backup(b)
+            _check_write(video, vsig0, is_playing)
             _own(out, st, st.st_mode & 0o7777)
             out_sig = sig(out)
             commit(out, video, vsig0)
             res.remuxed = True
+            if sig(video) != out_sig:
+                raise RuntimeError("video changed during undo")
+            vsig0 = out_sig
+            info = restored
             for l in ours_by_lang:
                 if mine(l):
                     done.add(l)
@@ -1512,14 +1785,14 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
                 info2 = probe(video)
                 f = db.file(video) or {}
                 finfo = dict(f.get("info") or {}, ownSig=new_sig, embLangs=emb_langs(video, info2, cfg),
-                             embFor=emb_rules(cfg))
-                db.put_file(video, new_sig, finfo, sorted(available(video, info2, cfg)))
+                             pictureOnly=picture_only(video, info2, cfg), embFor=emb_rules(cfg))
+                db.put_file(video, new_sig, finfo, sorted(set(available(video, info2, cfg)) | set(db.backups(video))))
         # external: remove dimmed files, restore overwritten ones
-        for x in sidecars(video, cfg):
-            if x["ours"] and x["lang"] and mine(x["lang"]):
-                os.remove(x["path"])
-                done.add(x["lang"])
-                res.events.append((x["lang"], "undone", {"what": "dimmed file removed"}))
+        for lang, (path, oldsig, digest) in files.items():
+            _check_write(video, vsig0, is_playing)
+            commit(None, path, (oldsig, digest))
+            done.add(lang)
+            res.events.append((lang, "undone", {"what": "dimmed file removed"}))
         for b in bks.values():
             if b["kind"] != "ext":
                 continue
@@ -1528,9 +1801,12 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
             tmp = tmp_beside(orig, ".dimmarr.tmp")
             temp_files.append(tmp)
             shutil.copyfile(b["backup"], tmp)
+            if file_hash(tmp) != verify_backup(b):
+                raise RuntimeError("backup changed during undo")
             _own(tmp, ost, ost.st_mode & 0o777)
-            try:                           # only over Dimmarr's own file, never one Bazarr just wrote
-                commit(tmp, orig, b["written"])
+            _check_write(video, vsig0, is_playing)
+            try:
+                commit(tmp, orig, (b["written"], (b["meta"] or {}).get("whash")))
             except RuntimeError:
                 raise RuntimeError(f"{os.path.basename(orig)} changed during undo")
             remove_backup(db, video, b)
@@ -1542,8 +1818,10 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False):
                 os.remove(f)
     if not done:
         raise Skip("nothing to undo")
+    avail = available(video, info, cfg)
     for l in done:
-        db.put_track(video, l, status="undone", colored_hash=None, err=None)
+        stats = dict(tracks.get(l, {}).get("stats") or {}, undoSource=source_identity(avail, l, cfg, vsig0))
+        db.put_track(video, l, status="undone", stats=stats, colored_hash=None, err=None)
         res.select.append(l)
         res.targets[l] = {"any": True}
     return res
@@ -1552,6 +1830,13 @@ def emb_langs(video, info, cfg):
     """languages of the originals inside the video (for the library index; sidecars are listed on every scan)"""
     mkv = video.lower().endswith(".mkv")
     return sorted({x["lang"] or "und" for x in embedded(info, cfg) if _original(x, cfg, mkv)})
+
+def picture_only(video, info, cfg):
+    """Keep enough detail in the index to prefer external text over embedded pictures."""
+    if not cfg.get("pictureSubtitles"):
+        return []
+    text = {x["lang"] or "und" for x in embedded(info, cfg) if x["text"] and _original(x, cfg, True)}
+    return sorted(set(emb_langs(video, info, cfg)) - text)
 
 def emb_rules(cfg):
     """the settings emb_langs() depends on: the index entry of a file is made again when they change"""
@@ -1597,11 +1882,11 @@ def publish_new(src, target):
         os.link(src, target)
     except FileExistsError:
         return False
-    except OSError:                       # neither available: last resort with a tiny window
-        if os.path.lexists(target):
-            return False
-        os.rename(src, target)
-        return True
+    except OSError as e:
+        # A separate exists() check followed by rename() can overwrite a newly arrived file.
+        raise RuntimeError(f"cannot safely create {target}: {e}") from e
+    if not os.path.samefile(src, target):
+        raise RuntimeError(f"{src} changed while moving it. Both files have been kept for review.")
     os.unlink(src)
     return True
 
@@ -1627,14 +1912,23 @@ def commit(out, video, vsig0):
     old = os.path.join(os.path.dirname(video), "." + os.path.basename(video) + ".dimmarr.old")
     if os.path.lexists(old):
         raise RuntimeError(f"a previous run left {old}; check it and remove it")
-    os.rename(video, old)
-    if sig(old) != vsig0:                 # replaced just before our rename: give the new file back
+    expected = None
+    if isinstance(vsig0, tuple):
+        vsig0, expected = vsig0
+    if not publish_new(video, old):
+        raise RuntimeError(f"a previous run left {old}")
+    try:
+        if os.path.islink(old) or sig(old) != vsig0 or (expected and file_hash(old) != expected):
+            raise RuntimeError("file changed during processing")
+        if out is None:                  # checked removal of a generated sidecar
+            os.unlink(old)
+            return
+        if not publish_new(out, video):
+            raise RuntimeError("video replaced during processing")
+    except BaseException:
         if not publish_new(old, video):
             log.error("Could not restore %s (kept as %s)", video, old)
-        raise RuntimeError("video changed during processing")
-    if not publish_new(out, video):       # a new file appeared at the path after our rename: it wins
-        os.unlink(old)
-        raise RuntimeError("video replaced during processing")
+        raise
     os.unlink(old)
 
 def _own(path, st, mode):
@@ -1644,7 +1938,7 @@ def _own(path, st, mode):
         pass
     os.chmod(path, mode)
 
-def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_files):
+def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_files, is_playing):
     tid = threading.get_ident()
     langs_new = {pl["lang"] for pl in plan}
     drop = []
@@ -1677,6 +1971,10 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
             cmd += [f"-metadata:s:s:{oi}", f"language={L.code3(x['lang'])}",
                     f"-metadata:s:s:{oi}", f"title={title}",
                     f"-metadata:s:s:{oi}", f"{MARK_TAG}=1"]
+            if meta:
+                cmd += [f"-metadata:s:s:{oi}", "DIMMARR_BACKUP=" + meta["id"]]
+            else:
+                cmd += [f"-metadata:s:s:{oi}", "DIMMARR_MODE=added"]
             if default_lang is not None:
                 is_target = x["lang"] == default_lang
             else:                          # "Don't change": keep the default of the track it replaces / stands for
@@ -1691,24 +1989,36 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
                 cmd += [f"-disposition:s:{oi}", "+default"]
             elif x["default"] and not is_target:
                 cmd += [f"-disposition:s:{oi}", "-default"]     # other flags (forced, SDH) stay
+                if not x["ours"]:
+                    cmd += [f"-metadata:s:s:{oi}", "DIMMARR_DEFAULT=1"]
     cmd.append(out)
     t = time.time()
     _mux(cmd)
     last_end = max(pl["stats"]["last_end"] for pl in plan)
-    verify(info, probe(out), len(drop), len(plan), last_end)
+    checked = probe(out)
+    verify(info, checked, len(drop), len(plan), last_end)
+    for pl, stream in zip(plan, embedded(checked, cfg)[len(subs):]):
+        if pl["ow"]:
+            meta = pl["ow"]["meta"]
+            backup = pl.get("new_backup") or pl["backup"]["backup"]
+            if stream["backupId"] != meta["id"] or file_hash(backup) != meta["originalHash"]:
+                raise RuntimeError(f"[{pl['lang']}] replacement or backup verification failed")
+        elif not stream["added"]:
+            raise RuntimeError(f"[{pl['lang']}] could not verify added track")
     _in_place(out)
-    if sig(video) != vsig0:
-        raise RuntimeError("video changed during processing")
+    _check_write(video, vsig0, is_playing)
     for pl in plan:                       # originals go next to the video only once the new MKV is good
         if pl["extract_to"]:
             tmp = tmp_beside(pl["extract_to"], ".dimmarr.tmp")
             temp_files.append(tmp)
             shutil.copyfile(pl["extract_src"], tmp)
             _own(tmp, st, 0o644)
+            _check_write(video, vsig0, is_playing)
             if not publish_new(tmp, pl["extract_to"]):
                 raise Skip(f"defer:a subtitle file appeared ({os.path.basename(pl['extract_to'])})")
     _own(out, st, st.st_mode & 0o7777)
     out_sig = sig(out)                    # rename/link keep inode, size and mtime
+    _check_write(video, vsig0, is_playing)
     commit(out, video, vsig0)
     log.info("  remuxed in %.0fs", time.time() - t)
     return out_sig
@@ -1749,7 +2059,10 @@ def preview(video, lang, cfg, db, state_dir):
     t0, step, ys, _ = luma
     kind = luma_kind(v)
     tmpdir = os.path.join(state_dir, "tmp"); os.makedirs(tmpdir, exist_ok=True)
-    kind_src, x = ("bk", {"path": bk["backup"]}) if bk else pick_source(avail[lang], cfg)
+    selected = ("bk", {"path": bk["backup"]}) if bk else pick_source(avail[lang], cfg)
+    if not selected:
+        raise Skip("no eligible subtitle in that language with the current source settings")
+    kind_src, x = selected
     temp = []
     try:
         cues = load_cues(x["path"] if kind_src in ("ext", "bk") else _extract_track(video, x, lang, tmpdir, temp),

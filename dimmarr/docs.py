@@ -21,14 +21,14 @@ DOCS = {
         "it here with a lock. To change it, change it in Bazarr."),
     "scanInterval": ("How often Dimmarr looks through your library.",
         "A scan lists your videos and the subtitle languages each one has. It notices deleted files and new "
-        "subtitles that nobody told Dimmarr about. It only reads folder listings, so it is quick even for a big "
-        "library, but it does wake up sleeping disks.\n\n"
+        "subtitles that nobody told Dimmarr about. It also checks for missing or edited dimmed files. "
+        "Scanning can wake up sleeping disks.\n\n"
         "With Sonarr, Radarr and Bazarr connected you rarely need it, because they tell Dimmarr about new files. "
         "Without them, a shorter interval means new subtitles are noticed sooner.\n\n"
         "0 turns the schedule off. You can always start a scan yourself with Scan Library."),
     "autoProcessNew": ("Dim subtitles that show up later, even without Bazarr.",
         "If a scan finds a subtitle that appeared after you installed Dimmarr, for example one you copied in by "
-        "hand, it is dimmed automatically.\n\n"
+        "hand, it is dimmed automatically. After Undo, that language stays unchanged until its source changes.\n\n"
         "Subtitles that were already in your library before Dimmarr are left alone. Use Mass Apply for those."),
     "settleSeconds": ("Leave a file alone for a while after it changes.",
         "A file that changed a moment ago is probably still being copied. Dimmarr waits this long and then looks "
@@ -84,7 +84,8 @@ DOCS = {
         "• External file: a file next to the video, for example Movie.en.dimmed.srt. The video isn't touched. "
         "Your player lists two subtitles for that language, the original and the dimmed one.\n\n"
         "• Overwrite original: the dimmed subtitle replaces the original, so your player shows just one. "
-        "Dimmarr keeps the original in its backups, and Undo Dimming brings it back.\n\n"
+        "Undo Dimming checks the backup before restoring the original. If the backup is missing or damaged, "
+        "Dimmarr keeps the current subtitle.\n\n"
         "A subtitle that is already dimmed is always updated where it is. Changing this setting never leaves you "
         "with two dimmed copies."),
     "massOutputMode": ("Where the dimmed subtitle goes for Mass Apply.",
