@@ -676,6 +676,71 @@ class Connections(unittest.TestCase):
         finally:
             I.http = orig
 
+    def test_plex_finds_a_file_with_a_comma_in_its_name(self):
+        # Plex reads a comma in the search as "or" and answers with every video that has one of the pieces
+        p = I.Plex({"url": "http://x", "token": "t", "pathMappings": []})
+        p._sections = (time.time(), [{"key": "3", "type": "show", "path": "/tv"}])
+        names = {"1": "/tv/S/S - E1 - Tape 1, Side A.mkv", "2": "/tv/S/S - E3 - Tape 2, Side A.mkv"}
+        def req(method, path, token=None, **kw):
+            keys = [path.rsplit("/", 1)[1]] if path.startswith("/library/metadata/") else ["1", "2"]
+            return I.ElementTree.fromstring("<MediaContainer>" + "".join(
+                f'<Video ratingKey="{k}"><Media><Part id="{k}0" file="/tv/S/other version.mkv"/></Media>'
+                f'<Media><Part id="{k}1" file="{names[k]}"><Stream id="7" streamType="3" index="2"/></Part></Media></Video>'
+                for k in keys) + "</MediaContainer>")
+        p.req = req
+        self.assertEqual(p.item(names["1"])[:2], ("1", "11"))
+        self.assertEqual(p.item(names["2"])[:2], ("2", "21"), "not just the first answer")
+        self.assertIsNone(p.item("/tv/S/S - E5 - Tape 3, Side A.mkv"), "never another video")
+
+    def test_sign_in_page_stays_on_this_server(self):
+        from dimmarr import web as W
+        self.assertEqual([W.local_path(x) for x in ("/library?a=1", "", None, "x", "//evil.example", "/\\evil.example",
+                                                    "/x\r\nSet-Cookie: a=b", "https://evil.example")],
+                         ["/library?a=1"] + ["/"] * 7)
+        for home in ("192.168.1.5:7979", "[fe80::1]:7979", "::1", "localhost:7979", "nas", "docker.lan:7979", "nas.local", "10.0.0.1"):
+            self.assertTrue(W.is_home_name(home), home)
+        for public in ("evil.example", "dimmarr.example.com:443", "lan.evil.example", "192.168.1.5.evil.example"):
+            self.assertFalse(W.is_home_name(public), public)
+
+    def test_plex_list_against_the_file(self):
+        track = lambda i, lang, title="", ours=False, hi=False, forced=False: \
+            {"index": i, "lang": lang, "title": title, "ours": ours, "hi": hi, "forced": forced}
+        same = I.Plex.lists_tracks
+        fr, tr = {"index": "2", "languageCode": "fra"}, {"index": "3", "languageCode": "tur", "title": "dimmed"}
+        self.assertTrue(same([fr, tr], [track(2, "fr"), track(3, "tr", "dimmed", True)], {"tr"}))
+        self.assertFalse(same([dict(fr, languageCode="tur"), dict(tr, languageCode="fra")],
+                              [track(2, "fr"), track(3, "tr", "dimmed", True)], {"tr"}))
+        self.assertTrue(same([dict(fr, title="Français"), tr, {"key": "/k", "languageCode": "tur"}],
+                             [track(2, None), track(3, "tr", "dimmed", True)], {"tr"}), "only what Dimmarr worked on")
+        # overwritten: no title, and the SDH track took the place of the regular one
+        self.assertFalse(same([{"index": "2", "languageCode": "tur"}, {"index": "3", "languageCode": "tur", "hearingImpaired": "1"}],
+                              [track(2, "tr", hi=True), track(3, "tr", ours=True)], {"tr"}))
+
+    def test_plex_choice_after_reading_again(self):
+        p = I.Plex({"url": "http://x", "token": "t", "pathMappings": []})
+        s = lambda id, index, lang, **kw: dict({"id": id, "index": index, "languageCode": lang}, **kw)
+        old = [s("1", "2", "tur"), s("2", "3", "fra"), s("3", "4", "zho")]
+        new = [s("1", "2", "fra"), s("2", "3", "zho"), s("3", "4", "tur", title="dimmed"),
+               {"id": "9", "key": "/k", "languageCode": "tur"}]
+        def go(chosen, now, dimmed=True, later=False, subs=new, ours=("4",)):
+            calls = []
+            p.item = lambda local, token=None: ("10", "20", [dict(x, selected="1") if x["id"] == now else x for x in subs])
+            p.req = lambda m, path, token=None, **kw: calls.append(kw["subtitleStreamID"])
+            p.restore_choice("/v", chosen, set(ours), dimmed, later=later)
+            return calls
+        self.assertEqual(go(old[0], "1"), ["3"], "Turkish: the dimmed one")
+        self.assertEqual(go(old[0], "1", dimmed=False), ["9"], "Turkish for someone who keeps the original")
+        self.assertEqual(go(old[1], "2"), ["1"], "French, which Dimmarr never worked on")
+        self.assertEqual(go(old[2], "3"), [], "the dimmed one went by the name of Chinese")
+        self.assertEqual(go(new[3], "9"), [], "the original file next to the video, chosen on purpose")
+        self.assertEqual(go(old[0], "1", later=True), ["3"])
+        self.assertEqual(go(old[0], "2", later=True), [], "a new choice since then")
+        undone = [s("1", "2", "fra"), s("2", "3", "tur")]
+        self.assertEqual(go(old[0], "1", subs=undone, ours=()), ["2"], "nothing dimmed any more: the original")
+        self.assertEqual(go(old[0], "1", subs=undone[:1], ours=()), [], "no Turkish left")
+        both = [s("1", "2", "fra"), s("5", "5", "tur", forced="1"), s("6", "4", "tur", title="dimmed")]
+        self.assertEqual(go(s("1", "2", "tur", forced="1"), "1", subs=both), ["5"], "forced stays forced")
+
     def test_plex_select_logic(self):
         p = I.Plex({"url": "http://x", "token": "t", "pathMappings": []})
         subs = [{"id": "1", "languageCode": "tur", "title": "", "selected": "1"},

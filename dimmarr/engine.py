@@ -1,6 +1,6 @@
 """The work itself: find original subtitles per language, measure scene brightness, write dimmed subtitles
 (embedded track or external file). The library file is only ever replaced atomically after verification."""
-import array, hashlib, json, logging, math, os, re, secrets, shutil, statistics, subprocess, tempfile, threading, time, zlib
+import array, errno, hashlib, json, logging, math, os, re, secrets, shutil, statistics, subprocess, tempfile, threading, time, zlib
 
 from . import languages as L, mkv, pgs
 
@@ -25,6 +25,19 @@ def run(cmd, **kw):
     if getattr(_tl, "low", False):
         cmd = LOW_PRIO + cmd
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+def sync(path):
+    """have a file (or folder) really on the disk before something else is deleted for it: after a power cut, a
+    file that was only just written can be empty"""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:                   # file systems that cannot do this, mostly for folders
+        if e.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EACCES, errno.EPERM, errno.EISDIR, errno.EBADF):
+            raise
 
 def sig(path):
     try:
@@ -716,11 +729,19 @@ def load_cues(src_file, cfg, tmpdir, lang=None):
     if src_file.lower().endswith(".sup"):
         return pgs.cues(slurp(src_file, "rb"))
     if src_file.lower().endswith((".ass", ".ssa", ".vtt")):
-        conv = os.path.join(tmpdir, f"conv-{threading.get_ident()}.srt")
-        r = run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", src_file, "-c:s", "srt", conv], timeout=600)
-        if r.returncode:
-            raise RuntimeError("subtitle conversion failed: " + r.stderr.strip()[-200:])
-        text = read_text(conv, cfg["encodings"], lang); os.remove(conv)
+        # ffmpeg drops the lines it cannot read as UTF-8, without an error: it gets the text in UTF-8
+        conv = os.path.join(tmpdir, f"conv-{threading.get_ident()}")
+        plain, srt = conv + os.path.splitext(src_file)[1].lower(), conv + ".srt"
+        try:
+            spit(plain, read_text(src_file, cfg["encodings"], lang).lstrip("\ufeff"))
+            r = run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", plain, "-c:s", "srt", srt], timeout=600)
+            if r.returncode:
+                raise RuntimeError("subtitle conversion failed: " + r.stderr.strip()[-200:])
+            text = slurp(srt)
+        finally:
+            for f in (plain, srt):
+                if os.path.exists(f):
+                    os.remove(f)
     else:
         text = read_text(src_file, cfg["encodings"], lang)
     return parse_srt(text)
@@ -880,6 +901,18 @@ def previous_output(video, lang, cfg, track):
         if os.path.isfile(path) and file_hash(path) == track["colored_hash"]:
             return path
     return ext_out_path(video, lang, cfg)
+
+def adopt_output(video, lang, cfg, track, db):
+    """the record of a dimmed file next to the video that has none (see DB.put_output), else the record as it is"""
+    if track.get("colored_hash") and (track.get("stats") or {}).get("output") == "external":
+        return track
+    path = ext_out_path(video, lang, cfg)
+    if os.path.islink(path) or not os.path.isfile(path):
+        return track
+    digest = file_hash(path)
+    if not db.is_output(digest, lang):
+        return track                       # written or edited by someone else
+    return dict(track, colored_hash=digest, stats={"output": "external", "outputFile": os.path.basename(path)})
 
 def _check_output(path, expected):
     if os.path.lexists(path) and (not expected or os.path.islink(path) or file_hash(path) != expected):
@@ -1073,8 +1106,10 @@ def _store_backup(state_dir, video, lang, src, name):
     os.close(fd)
     try:
         shutil.copyfile(src, tmp)
+        sync(tmp)
         dst = tmp[:-4] + "-" + name
         os.rename(tmp, dst)
+        sync(d)
         return dst
     finally:
         if os.path.exists(tmp):
@@ -1111,6 +1146,7 @@ def _write_beside(target, text, st, mode, temp_files):
     temp_files.append(tmp)
     _save(tmp, text)
     _own(tmp, st, mode)
+    sync(tmp)
     return tmp
 
 # -copyts: every input keeps its own times. Without it ffmpeg moves each input to start at zero, and a subtitle
@@ -1375,6 +1411,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             p = prev.get(lang, {})
             if automatic and still_undone(p, avail, lang, cfg, vsig0, own_sig):
                 continue
+            p = prev[lang] = adopt_output(video, lang, cfg, p, db)
             old_out = previous_output(video, lang, cfg, p)
             if old_out:
                 _check_output(old_out, p.get("colored_hash"))
@@ -1468,7 +1505,8 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             cues = load_cues(src_file, cfg, tmpdir, lang)
             if b:
                 count = (b["meta"] or {}).get("cueCount", (p.get("stats") or {}).get("lines"))
-                if count is not None and count != len(cues):
+                # with its hash checked, a backup is whole: older versions lost lines of ASS files while counting
+                if count is not None and count != len(cues) and not (b["meta"] or {}).get("originalHash"):
                     raise RuntimeError(f"[{lang}] backup cue count changed")
             if len(cues) < cfg["minCues"]:
                 res.events.append((lang, "skipped", {"reason": f"only {len(cues)} lines", "source": desc}))
@@ -1511,7 +1549,8 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                     log.info("  [%s] the dimmed track is stored far from its place in the file: writing it again", lang)
                     unchanged = False
             if unchanged:
-                db.put_track(video, lang, src=desc, ssig=ssig, status="done", style=style_fp, stats=stats, err=None)
+                db.put_track(video, lang, src=desc, ssig=ssig, status="done", colored_hash=chash, style=style_fp,
+                             stats=stats, err=None)
                 res.events.append((lang, "unchanged", stats))
                 continue
             plan.append({"lang": lang, "mode": mode, "ow": ow, "backup": b, "fmt": lcfg["outputFormat"],
@@ -1569,6 +1608,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                     raise RuntimeError(f"[{lang}] subtitle changed while processing")
                 tmp = _write_beside(outp, pl["colored"], st, 0o644, temp_files)
                 _check_write(video, expected_video, is_playing)
+                db.put_output(pl["chash"], lang)
                 existed = os.path.lexists(outp)
                 if existed and outp == old_out:
                     commit(tmp, outp, (sig(outp), previous_hash))
@@ -1703,6 +1743,21 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False, 
         if (any(x["backupId"] for x in xs) or mode == "overwrite" or
                 (not all(x["added"] for x in xs) and lang not in avail and mode != "embedded")):
             raise RuntimeError(f"[{lang}] no verified original for this track, leaving it alone")
+    for lang in set(avail) - set(tracks):
+        found = adopt_output(video, lang, cfg, {}, db)
+        if found:
+            tracks[lang] = found
+    # never take away the only subtitle in a language: whatever the settings say about which ones to dim
+    originals_of = set(bks) | set(available(video, info, dict(cfg, skipForced=False, includeUndetermined=True,
+                                                             pictureSubtitles=True)))
+    alone = {l for l in set(ours_by_lang) | {l for l, t in tracks.items() if previous_output(video, l, cfg, t) and
+                                            os.path.lexists(previous_output(video, l, cfg, t))}
+             if mine(l) and l not in originals_of}
+    if alone:
+        log.warning("  the original %s subtitle is gone: keeping the dimmed one", ", ".join(L.name(l) for l in sorted(alone)))
+        wanted_too = mine
+        def mine(lang):
+            return lang not in alone and wanted_too(lang)
     files = {}
     for lang, track in tracks.items():
         if mine(lang):
@@ -1817,6 +1872,9 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False, 
             if f and os.path.exists(f):
                 os.remove(f)
     if not done:
+        if alone:
+            raise RuntimeError("the original subtitle is gone, so the dimmed one is the only one left "
+                               f"({', '.join(L.name(l) for l in sorted(alone))}): not removed")
         raise Skip("nothing to undo")
     avail = available(video, info, cfg)
     for l in done:
@@ -1901,6 +1959,7 @@ def add_sidecar(video, name, data):
     try:
         _save(tmp, data)
         _own(tmp, st, st.st_mode & 0o666)
+        sync(tmp)
         return target if publish_new(tmp, target) else None
     finally:
         if os.path.lexists(tmp):
@@ -1915,6 +1974,8 @@ def commit(out, video, vsig0):
     expected = None
     if isinstance(vsig0, tuple):
         vsig0, expected = vsig0
+    if out is not None:
+        sync(out)
     if not publish_new(video, old):
         raise RuntimeError(f"a previous run left {old}")
     try:
@@ -1929,7 +1990,11 @@ def commit(out, video, vsig0):
         if not publish_new(old, video):
             log.error("Could not restore %s (kept as %s)", video, old)
         raise
-    os.unlink(old)
+    sync(os.path.dirname(video))
+    # from here on the old file is not needed: under this name the next start deletes it if this one is interrupted
+    done = old[:-len(".dimmarr.old")] + ".dimmarr.done"
+    os.rename(old, done)
+    os.unlink(done)
 
 def _own(path, st, mode):
     try:
@@ -2013,6 +2078,7 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
             temp_files.append(tmp)
             shutil.copyfile(pl["extract_src"], tmp)
             _own(tmp, st, 0o644)
+            sync(tmp)
             _check_write(video, vsig0, is_playing)
             if not publish_new(tmp, pl["extract_to"]):
                 raise Skip(f"defer:a subtitle file appeared ({os.path.basename(pl['extract_to'])})")

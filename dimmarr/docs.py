@@ -260,7 +260,8 @@ DOCS = {
         "Login page: you sign in with the username and password below."),
     "authRequired": ("Who has to sign in.",
         "For everyone: always ask.\n"
-        "Not for devices on my home network: only ask visitors from outside.\n\n"
+        "Not for devices on my home network: only ask visitors from outside, and anyone who opens Dimmarr under a "
+        "public address such as dimmarr.example.com.\n\n"
         "Behind a reverse proxy every visitor looks like a device at home, so use 'For everyone' there."),
     "username": ("The name you sign in with.", "Used with the login page."),
     "password": ("The password you sign in with.",
@@ -312,7 +313,7 @@ DOCS = {
         "Plex keeps a separate subtitle choice for every account. The setting above is about your own account; "
         "this one is about the accounts you share your server with.\n\n"
         "• Leave their subtitle choice alone: Dimmarr doesn't touch it. Plex decides which of the two subtitles "
-        "of a language they get.\n"
+        "of a language they get. (When Plex has to read a video again, Dimmarr puts back the language they had.)\n"
         "• Keep them on the original subtitle: for people who watch in a bright room. Where Plex has picked the "
         "dimmed subtitle for someone, Dimmarr moves them to the original in the same language. This needs an "
         "original to go back to, so it doesn't fit the Overwrite output. When you choose this, Dimmarr goes "
@@ -340,7 +341,9 @@ DOCS = {
         "token belongs to."),
     "plex.refresh": ("Tell Plex when a file changed.",
         "Plex then looks at just that movie or episode, so the dimmed subtitle shows up right away instead of "
-        "after the next library scan."),
+        "after the next library scan.\n\n"
+        "Plex sometimes keeps the old list of subtitles and shows the dimmed one as another language. Dimmarr looks "
+        "for that a few times after dimming and has Plex read the video again if needed."),
     "plex.downloads": ("Dim the subtitles you download in Plex itself.",
         "When you search for a subtitle in Plex (in the player, or under ⋯ → Search for Subtitles), Plex keeps it "
         "in its own folder, where Dimmarr can't see it. With this on, Dimmarr asks Plex for it, saves it next to "

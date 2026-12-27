@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.8
+
+- Bug fixes and improvements
+
 ## 0.3.7
 
 - Undo checks the original subtitle before restoring it, Mass Apply respects your language choices, and Dimmarr leaves edited subtitles alone.

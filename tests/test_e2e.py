@@ -1535,6 +1535,192 @@ class Regressions(unittest.TestCase):
         self.assertEqual(new.read_text(), "new")
 
 
+class KeepsTrack(unittest.TestCase):
+    """interrupted jobs, renamed folders, lost originals: nothing is lost and no file is stuck afterwards"""
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.lib = os.path.join(self.d, "lib")
+        os.makedirs(os.path.join(self.lib, "keep"))
+        E.spit(os.path.join(self.lib, "keep", "x.txt"), "x")
+        with patch("dimmarr.app.logs.setup"):
+            self.app = App(os.path.join(self.d, "config"))
+        self.app.cfg.data.update(rootFolders=[{"path": self.lib, "type": "movies"}], gpu="cpu", settleSeconds=0)
+        self.app.db.kv_set("installed", time.time() - 3600)
+        self.addCleanup(self.app.db.c.close)
+
+    def video(self, folder="Old", src="plain.mkv", **files):
+        d = os.path.join(self.lib, folder)
+        os.makedirs(d)
+        shutil.copy(f"{SRC}/{src}", f"{d}/M.mkv")
+        for lang, text in files.items():
+            E.spit(f"{d}/M.{lang}.srt", text)
+        return f"{d}/M.mkv"
+
+    def run_jobs(self):
+        while job := self.app.db.next_job():
+            self.app._run_job(job)
+
+    def dim(self, video, **kw):
+        self.app.enqueue(video, "manual", 1, None, True, **kw)
+        self.run_jobs()
+
+    def statuses(self, video):
+        return {l: (t["status"], t["err"]) for l, t in self.app.db.tracks(video).items()}
+
+    def test_a_job_interrupted_between_two_languages(self):
+        v = self.video(en=ES, tr=TR)
+        asked = []
+        def someone_presses_play(path):
+            asked.append(path)
+            if len(asked) == 3:
+                raise E.Skip("defer:playing")
+            return False
+        self.app.unsafe_to_write = someone_presses_play
+        self.dim(v)
+        self.assertTrue(os.path.exists(v[:-4] + ".en.dimmed.srt"))
+        self.assertFalse(os.path.exists(v[:-4] + ".tr.dimmed.srt"))
+        self.app.unsafe_to_write = lambda path: False
+        self.app.db.x("update queue set notbefore=0")
+        self.run_jobs()
+        self.assertEqual(self.statuses(v), {"en": ("done", None), "tr": ("done", None)})
+        E.spit(v[:-4] + ".en.dimmed.srt", "mine")
+        self.app.db.x("delete from tracks")
+        self.dim(v)
+        self.assertEqual(rd(v[:-4] + ".en.dimmed.srt"), "mine", "never a file Dimmarr didn't write")
+
+    def test_a_renamed_folder_or_file_keeps_its_dimmed_file(self):
+        v = self.video(tr=TR)
+        self.dim(v)
+        os.rename(os.path.dirname(v), os.path.join(self.lib, "New"))       # nobody told Dimmarr
+        n = os.path.join(self.lib, "New", "M.mkv")
+        self.app.scan()
+        self.run_jobs()
+        self.assertEqual(self.statuses(n), {"tr": ("done", None)})
+        m = os.path.join(self.lib, "New", "Better Name.mkv")               # Radarr did
+        for end in (".mkv", ".tr.srt", ".tr.dimmed.srt"):
+            os.rename(n[:-4] + end, m[:-4] + end)
+        self.app.moved(n, m)
+        self.assertEqual((self.statuses(n), self.statuses(m)), ({}, {"tr": ("done", None)}))
+        self.dim(m)
+        self.assertEqual(self.statuses(m), {"tr": ("done", None)})
+        self.app.db.x("delete from tracks")                                 # undo knows its own file without a record
+        E.undo(m, self.app.cfg.data, self.app.db, self.app.config_dir)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(m))), ["Better Name.mkv", "Better Name.tr.srt"])
+
+    def later(self):
+        from dimmarr.app import BACKUP_GRACE_DAYS
+        self.app.db.x("update backups set orphaned=orphaned-?", ((BACKUP_GRACE_DAYS + 1) * 86400,))
+        self.app.housekeeping()
+
+    def test_originals_follow_a_renamed_folder(self):
+        self.app.cfg.data.update(outputMode="overwrite", overwriteEmbedded="replace", autoProcessNew=False)
+        a, b = self.video("A", tr=TR), self.video("B", "emb_es.mkv")
+        self.dim(a); self.dim(b)
+        for x in "AB":
+            os.rename(os.path.join(self.lib, x), os.path.join(self.lib, x + "2"))
+        a, b = os.path.join(self.lib, "A2", "M.mkv"), os.path.join(self.lib, "B2", "M.mkv")
+        self.app.scan()
+        self.later()
+        self.assertEqual((list(self.app.db.backups(a)), list(self.app.db.backups(b))), (["tr"], ["es"]))
+        for v in (a, b):
+            E.undo(v, self.app.cfg.data, self.app.db, self.app.config_dir)
+        self.assertEqual(rd(a[:-4] + ".tr.srt"), TR)
+        self.assertFalse(any(tg(s).get("dimmarr") for s in subs(b)))
+
+    def test_originals_are_looked_for_before_they_are_deleted(self):
+        self.app.cfg.data.update(outputMode="overwrite", overwriteEmbedded="replace", autoProcessNew=False)
+        a, b, c = self.video("A", tr=TR), self.video("B", "emb_es.mkv"), self.video("C", tr=TR.replace("Son", "NOW!"))
+        for v in (a, b, c):
+            self.dim(v)
+        for x in "AB":
+            os.rename(os.path.join(self.lib, x), os.path.join(self.lib, x + "2"))
+        shutil.rmtree(os.path.join(self.lib, "C"))
+        relink, self.app._relink = self.app._relink, lambda *a, **kw: None          # indexed by an older version
+        self.app.scan()
+        self.app._relink = relink
+        self.app.cfg.data["rootFolders"].append({"path": os.path.join(self.d, "offline"), "type": "movies"})
+        self.later()
+        self.assertEqual(self.app.db.orphaned_count(), 3, "the video may be in the folder that is offline")
+        self.app.cfg.data["rootFolders"].pop()
+        self.app.housekeeping()
+        self.assertEqual(self.app.db.orphaned_count(), 0)
+        self.assertEqual([list(self.app.db.backups(os.path.join(self.lib, x, "M.mkv"))) for x in ("A2", "B2", "C")],
+                         [["tr"], ["es"], []], "only the deleted video's is gone")
+        # two originals that look the same once dimmed: which one belongs to the file that's left can't be told
+        d, e = self.video("D", tr=TR.replace("Son", "x")), self.video("E", tr=TR.replace("Son", "x") + "\n")
+        self.dim(d); self.dim(e)
+        os.rename(os.path.dirname(d), os.path.join(self.lib, "D2"))
+        shutil.rmtree(os.path.dirname(e))
+        self.app.scan()
+        self.later()
+        self.assertEqual(self.app.db.orphaned_count(), 2, "both are kept")
+
+    def test_undo_keeps_the_only_subtitle(self):
+        self.app.cfg.data.update(outputMode="embedded", originalHandling="extract")
+        v = self.video("A", "emb_es.mkv")
+        self.dim(v)
+        E.spit(v[:-4] + ".tr.srt", TR)
+        self.dim(v)
+        self.assertEqual(len(subs(v)), 2)
+        os.remove(v[:-4] + ".es.srt")
+        E.undo(v, self.app.cfg.data, self.app.db, self.app.config_dir)
+        self.assertEqual([tg(s).get("language") for s in subs(v)], ["spa"], "Turkish has its original, Spanish doesn't")
+        with self.assertRaisesRegex(RuntimeError, "only one left"):
+            E.undo(v, self.app.cfg.data, self.app.db, self.app.config_dir)
+        self.assertEqual(len(subs(v)), 1)
+
+    def test_subtitle_files_in_old_encodings(self):
+        lines = ["Merhaba", "Çok güzel şarkı", "Işık söndü", "Son"]
+        cfg = self.app.effective_settings()
+        head = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n" \
+               "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        ass = head + "".join(f"Dialogue: 0,0:00:0{2*i}.00,0:00:0{2*i+1}.00,Default,,0,0,0,,{x}\n" for i, x in enumerate(lines))
+        vtt = "WEBVTT\n\n" + "".join(f"00:00:0{2*i}.000 --> 00:00:0{2*i+1}.000\n{x}\n\n" for i, x in enumerate(lines))
+        for ext, text in (("ass", ass), ("vtt", vtt)):
+            for enc in ("cp1254", "utf-8", "utf-8-sig", "utf-16"):
+                p = os.path.join(self.d, f"x.{ext}")
+                E.spit(p, text.encode(enc), "wb")
+                got = [E.re.sub(r"<[^>]*>|\{[^}]*\}", "", c[2]) for c in E.load_cues(p, cfg, self.d, "tr")]
+                self.assertEqual(got, lines, (ext, enc))
+        self.assertEqual([f for f in os.listdir(self.d) if f.startswith("conv-")], [])
+
+    def test_a_replacement_interrupted_at_its_very_end(self):
+        v = self.video(tr=TR)
+        new = os.path.join(self.lib, "new"); shutil.copy(v, new)
+        unlink = os.unlink
+        def power_cut(path, *a, **kw):
+            if path.endswith(".dimmarr.done"):
+                raise KeyboardInterrupt
+            return unlink(path, *a, **kw)
+        synced = []
+        with patch.object(E, "sync", side_effect=synced.append), patch.object(E.os, "unlink", side_effect=power_cut):
+            with self.assertRaises(KeyboardInterrupt):
+                E.commit(new, v, E.sig(v))
+        self.assertEqual(synced, [new, os.path.dirname(v)], "on the disk before the old one goes")
+        left = os.path.join(os.path.dirname(v), ".M.mkv.dimmarr.done")
+        self.assertTrue(os.path.exists(left) and os.path.exists(v))
+        self.app.cleanup_leftovers()
+        self.assertFalse(os.path.exists(left))
+        shutil.copy(v, new)
+        E.commit(new, v, E.sig(v))
+        os.rename(v, left)                 # the video itself is missing: never delete what may be the last copy
+        self.app.cleanup_leftovers()
+        self.assertTrue(os.path.exists(left))
+
+    def test_a_job_that_breaks_does_not_hold_up_the_queue(self):
+        v = self.video(tr=TR)
+        self.app.titles = Mock(side_effect=PermissionError(13, "Permission denied"))
+        E.spit(v, "not a video")
+        self.dim(v)
+        self.assertEqual(self.app.db.queue_count(), 0, "a failure, not a crash")
+        self.app.enqueue(v, "manual", 1, None, True)
+        self.app._run_job = Mock(side_effect=lambda job: self.app.stop.set() or 1 / 0)
+        with patch("dimmarr.app.time.sleep"):
+            self.app._worker("fast", False)
+        self.assertEqual((self.app.db.queue_count(), self.app.db.next_job()), (1, None), "later, after the others")
+
+
 class Service(unittest.TestCase):
     """the App + web server: scan, Mass Apply, queue workers, API, auth, webhooks"""
     @classmethod
@@ -2050,6 +2236,166 @@ class Service(unittest.TestCase):
             del self.app.plex, self.app.playing
             self.app.cfg.data.update(languageMode=langs[0], preferredLanguages=langs[1])
             shutil.rmtree(os.path.join(self.lib, "Show P"))
+
+    def test_z16_plex_kept_the_track_list_from_before(self):
+        """Plex can keep listing the tracks a video had before Dimmarr rewrote it: the last one, which is Dimmarr's,
+        then goes by the name and language of another"""
+        from dimmarr.integrations import Plex
+        d = os.path.join(self.lib, "Show Q", "Season 1")
+        os.makedirs(d)
+        p = os.path.join(d, "Show Q - S01E01.mkv")
+        sh("ffmpeg", "-v", "error", "-i", f"{SRC}/plain.mkv", *["-i", f"{SRC}/tr.srt"] * 3, "-map", "0", "-map", "1", "-map", "2",
+           "-map", "3", "-c", "copy", "-c:s", "srt", "-metadata:s:s:0", "language=tur", "-metadata:s:s:1", "language=fra",
+           "-metadata:s:s:2", "language=chi", "-metadata:s:s:2", "title=Traditional", p)
+        def listed():
+            return [{"id": str(100 + s["index"]), "index": str(s["index"]), "languageCode": tg(s).get("language"),
+                     "title": tg(s).get("title", "")} for s in subs(p)]
+        stale = listed()
+        old = time.time() - 86400
+        os.utime(p, (old, old))
+        handling, self.app.cfg.data["originalHandling"] = self.app.cfg.data["originalHandling"], "extract"
+        try:
+            self.app.enqueue(p, "manual", 1, ["tr"], True)
+            self.assertTrue(self.wait(lambda: any(tg(s).get("dimmarr") for s in subs(p)) and self.app.db.queue_count() == 0
+                                      and not any(v.get("job") for v in self.app.running.values())))
+        finally:
+            self.app.cfg.data["originalHandling"] = handling
+        fresh = listed()
+        self.assertTrue(os.path.exists(p[:-4] + ".tr.srt"), "the original is next to the video now")
+        self.assertEqual(([s["index"] for s in fresh], fresh[-1]["languageCode"], stale[-1]["languageCode"]),
+                         ([s["index"] for s in stale], "tur", "chi"), "as many tracks as before, in another order")
+        original = {"id": "200", "key": "/library/streams/200", "file": p[:-4] + ".tr.srt", "languageCode": "tur"}
+        stale.append(original); fresh.append(original)
+        plex = Plex({"url": "http://plex", "token": "t", "pathMappings": []})
+        chinese, dimmed = stale[-2]["id"], fresh[-2]["id"]       # the same id: Plex keeps it with the place in the list
+        seen = {"list": stale, "selected": {None: chinese, "friend": stale[0]["id"]}, "analyzed": 0, "works": True,
+                "down": False}
+        def item(local, token=None):
+            if seen["down"]:
+                raise urllib.error.URLError("refused")
+            if local != p:
+                return None
+            return "9", "20", [dict(s, selected="1") if s["id"] == seen["selected"][token] else dict(s) for s in seen["list"]]
+        def req(method, path, token=None, **kw):
+            if path == "/library/metadata/9/analyze":
+                self.assertEqual(method, "PUT")
+                seen["analyzed"] += 1
+                if seen["works"]:
+                    seen["list"] = fresh
+            else:
+                self.assertEqual((method, path), ("PUT", "/library/parts/20"))
+                seen["selected"][token] = kw["subtitleStreamID"]
+        plex.item, plex.req, plex.user_tokens = item, req, lambda: {"Friend": "friend"}
+        conn = self.app.cfg.data["connections"]["plex"]
+        keep = dict(conn)
+        conn.update(refresh=True, select="auto", others="original")
+        import dimmarr.app as A
+        pause, A.PLEX_LIST_PAUSE = A.PLEX_LIST_PAUSE, 0
+        self.app.plex = lambda: plex
+        self.app.playing = lambda: {p}
+        def later(seconds):                # as if the video had been dimmed this long ago
+            self.app.db.x("update tracks set updated=? where path=?", (time.time() - seconds, p))
+        def check(**kw):
+            n = seen["analyzed"]
+            self.app.check_plex_lists(**kw)
+            return seen["analyzed"] - n
+        try:
+            self.app.db.kv_set("plexLists", {})
+            later(5)
+            self.app.playing = lambda: set()
+            self.assertEqual(check(), 0, "Plex gets a moment to read the video first")
+            later(90)
+            self.app.playing = lambda: {p}
+            self.assertEqual(check(), 0, "not while it's being watched")
+            self.app.playing = lambda: set()
+            seen["down"] = True
+            self.assertEqual(check(), 0, "Plex can't be reached: tried again later")
+            seen["down"] = False
+            self.assertEqual(check(), 1)
+            self.assertEqual(seen["selected"][None], dimmed, "the dimmed one, now under its own name")
+            french = next(s for s in fresh if s["languageCode"] == "fra")
+            self.assertEqual(stale[0]["id"], french["id"])
+            self.assertEqual(seen["selected"]["friend"], "200", "had the Turkish original, whose place is now French's")
+            self.assertEqual(check(), 0, "looked at once per step")
+            # the owner had picked the Turkish track of the old list: its place now belongs to French
+            seen.update(list=stale, selected={None: stale[0]["id"], "friend": None})
+            self.assertEqual(check(full=True), 1)
+            self.assertEqual(seen["selected"], {None: dimmed, "friend": None}, "Turkish again; off stays off")
+            # another language, chosen on purpose from a correct list
+            seen["selected"][None] = french["id"]
+            self.assertEqual(check(full=True), 0, "the list is right: nothing to do")
+            self.assertEqual(seen["selected"][None], french["id"])
+            # Plex doesn't follow: a few tries, then never again
+            seen.update(list=stale, works=False)
+            self.app.db.kv_set("plexLists", {})
+            later(40 * 3600)
+            self.assertEqual([check(), check()], [1, 0], "dimmed long ago: one look")
+            state = lambda: self.app.db.kv_get("plexLists")[p][1:3]
+            self.assertEqual(state(), [3, 1], "still due, after a while")
+            def due():
+                s = self.app.db.kv_get("plexLists"); s[p][3] = 0
+                self.app.db.kv_set("plexLists", s)
+            # Plex needed longer than Dimmarr waits: the choices are put back at the next look
+            seen.update(list=stale, selected={None: stale[0]["id"], "friend": None})
+            due()
+            self.assertEqual(check(), 1)
+            self.assertEqual(seen["selected"][None], stale[0]["id"])
+            seen["list"] = fresh
+            due()
+            self.assertEqual(check(), 0)
+            self.assertEqual((seen["selected"][None], state()), (dimmed, [4, 0]), "Turkish again")
+            self.assertEqual(self.app.db.kv_get("plexListChoices"), {})
+            # the share isn't there yet, or Plex doesn't know the video: not the only look it gets
+            seen["works"] = True
+            for broken in ("file", "plex"):
+                self.app.db.kv_set("plexLists", {})
+                if broken == "file":
+                    os.rename(p, p + ".away")
+                else:
+                    plex.item = lambda local, token=None: None
+                try:
+                    self.assertEqual(check(), 0)
+                    self.assertEqual(state(), [3, 1], broken)
+                finally:
+                    if broken == "file":
+                        os.rename(p + ".away", p)
+                    plex.item = item
+            # an error about one video doesn't keep the others from being looked at
+            asked = []
+            def broken_item(local, token=None):
+                asked.append(local)
+                raise urllib.error.HTTPError("http://plex", 500, "error", {}, None)
+            plex.item = broken_item
+            check(full=True)
+            others = len(asked)
+            self.app.db.x("insert into tracks(path, lang, status, stats, updated) select ?, lang, status, stats, updated "
+                          "from tracks where path=?", (p + ".copy.mkv", p))
+            shutil.copy(p, p + ".copy.mkv")
+            asked.clear()
+            check(full=True)
+            self.assertEqual(len(asked), others + 1)
+            self.app.db.x("delete from tracks where path=?", (p + ".copy.mkv",))
+            plex.item = item
+            # plex.tv can't be reached, and "Never": the owner's choice of language still survives
+            def offline(): raise urllib.error.URLError("no internet")
+            plex.user_tokens = offline
+            conn.update(select="never")
+            seen.update(list=stale, selected={None: stale[0]["id"], "friend": None})
+            self.assertEqual(check(full=True), 1)
+            self.assertEqual(seen["selected"][None], "200", "the original, not the dimmed one")
+            conn.update(select="auto")
+            # right after dimming: the owner is on the original file, and the dimmed one isn't found in the old list
+            seen.update(list=stale, selected={None: "200", "friend": None})
+            real = plex.select_dimmed
+            plex.select_dimmed = lambda *a, **kw: real(*a, **dict(kw, attempts=1, wait=0))
+            plex.refresh = lambda path: None
+            self.app._plex_after(p, {"tr": {"title": fresh[-2]["title"]}}, "tr", self.app.cfg.data)
+            self.assertEqual(seen["selected"][None], dimmed)
+        finally:
+            A.PLEX_LIST_PAUSE = pause
+            del self.app.plex, self.app.playing
+            conn.clear(); conn.update(keep)
+            shutil.rmtree(os.path.join(self.lib, "Show Q"))
 
     def test_z8_folder_picker(self):
         st, d = self.call("GET", "/api/v1/filesystem?path=" + urllib.parse.quote(self.lib))

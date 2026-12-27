@@ -1,5 +1,6 @@
 """The service: queue workers, scheduled tasks, connections, health. The web server talks to an App."""
-import fcntl, hashlib, json, logging, os, platform, re, shutil, subprocess, sys, threading, time, traceback, urllib.request
+import fcntl, hashlib, json, logging, os, platform, re, shutil, subprocess, sys, threading, time, traceback
+import urllib.error, urllib.request
 
 from . import __version__, engine, languages as L, logs
 from .config import Config
@@ -22,6 +23,9 @@ PRIO_MASS = 9       # Mass Apply
 BACKUP_GRACE_DAYS = 14   # backups of a video that vanished without a Sonarr/Radarr delete event
 DEFER_SECONDS = 600
 PLEX_SWEEP_SECONDS = 6 * 3600   # how often every video in Plex is looked at for subtitles Plex downloaded
+PLEX_LIST_CHECKS = (60, 1800, 6 * 3600, 30 * 3600)   # this long after dimming: does Plex list the right tracks?
+PLEX_LIST_PAUSE = 2             # seconds between two looks while Plex reads a video again
+PLEX_LIST_TRIES = 8             # when a look isn't possible: again after 5, 10, 20... minutes, this many times
 
 class App:
     def __init__(self, config_dir):
@@ -52,6 +56,7 @@ class App:
         self.update_info = None
         self.cfg.listeners.append(self._on_settings)
         self._others_pass = threading.Lock()
+        self._plex_lists = threading.Lock()
         self._lock_fd = None
 
     # ------------------------------------------------------------ lifecycle
@@ -86,6 +91,9 @@ class App:
         self._task("Plex Subtitle Check", lambda: 120,
                    lambda: self.poll_plex(full=self.tasks["Plex Subtitle Check"]["manual"]), first_delay=40,
                    enabled=lambda: bool(self.enabled("plex")) and self.cfg.conn("plex")["downloads"])
+        self._task("Plex Track List Check", lambda: 300,
+                   lambda: self.check_plex_lists(full=self.tasks["Plex Track List Check"]["manual"]), first_delay=90,
+                   enabled=lambda: bool(self.enabled("plex")) and self.cfg.conn("plex")["refresh"])
         self._task("Housekeeping", lambda: 86400, self.housekeeping, first_delay=60)
         self._task("Check for Updates", lambda: 86400, self.check_update, first_delay=120,
                    enabled=lambda: self.cfg["updateCheck"])
@@ -363,6 +371,7 @@ class App:
     def _worker(self, name, bulk):
         engine._tl.low = bulk and self.cfg["lowPriority"]
         while not self.stop.is_set():
+            job = None
             try:
                 if bulk:
                     ok, why = self.bulk_allowed()
@@ -393,6 +402,11 @@ class App:
                     self._wait_plex(name)
             except Exception:
                 qlog.error("Worker %s: unexpected error\n%s", name, traceback.format_exc())
+                if job:                    # not again right away: the other files go first
+                    try:
+                        self.db.postpone(job["id"], DEFER_SECONDS)
+                    except Exception:
+                        qlog.error("Could not postpone the job\n%s", traceback.format_exc())
                 self.running.pop(name, None)
                 time.sleep(5)
 
@@ -508,8 +522,12 @@ class App:
             except Exception as e:
                 msg = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
                 qlog.error("Failed: %s: %s", path, msg, exc_info=not isinstance(e, RuntimeError))
+                try:
+                    title = self.titles([path]).get(path)
+                except Exception:          # a library folder that can't be read, for example
+                    title = None
                 self.notify("failed", f"Could not {'undo' if output == 'undo' else 'dim'} "
-                                      f"{self.titles([path]).get(path) or os.path.basename(path)}: {msg[:300]}")
+                                      f"{title or os.path.basename(path)}: {msg[:300]}")
                 if job["source"] == "repair":
                     self._retry_repair(path)
                 self.db.add_history(path, getattr(e, "dimmarr_lang", None), "failed", job["source"], {"error": msg[:1000]})
@@ -560,6 +578,10 @@ class App:
             if pc["select"] != "never" and (pc["select"] != "same_language" or prev_lang):
                 got = p.select_dimmed(path, targets, pc["select"], prev_lang, cfg["preferredLanguages"],
                                       before=before, is_dimmed=self._dimmed_stream(cfg))
+                if not got and any("title" in t or "index" in t for t in targets.values()) and \
+                        self._correct_plex_list(p, path):          # it was looking at the old list
+                    got = p.select_dimmed(path, targets, pc["select"], prev_lang, cfg["preferredLanguages"],
+                                          attempts=1, wait=0, is_dimmed=self._dimmed_stream(cfg))
                 if got:
                     plog.info("Selected the dimmed %s subtitle: %s", L.name(got), path)
                 else:
@@ -717,6 +739,13 @@ class App:
                     self.db.drop_backup(old, lang)
                     self.db.put_backup(new, lang, b["kind"], orig, b["backup"], b["meta"], b["written"])
                 qlog.info("Backup of the %s subtitle follows the renamed video: %s", L.name(lang), new)
+            if not os.path.exists(old):
+                self.db.move_tracks(old, new)
+                for lang, t in self.db.tracks(new).items():
+                    stats = t.get("stats") or {}
+                    name = stats.get("outputFile") or ""
+                    if name.startswith(ob + ".") and nb != ob:      # the dimmed file under the video's new name
+                        self.db.put_track(new, lang, stats=dict(stats, outputFile=nb + name[len(ob):]))
 
     def forget_deleted(self, paths, folders=()):
         """Sonarr/Radarr deleted these files or folders: forget them now (after the files are really gone)"""
@@ -801,6 +830,42 @@ class App:
                         changed.append(lang)
         return sorted(changed)
 
+    def _relink(self, video, cfg, info=None):
+        """the originals of overwritten subtitles follow a video that was moved or renamed without a word from
+        Sonarr or Radarr. Call with the lock of the path held. False when that could not be sorted out."""
+        if not self.db.q("select 1 from backups limit 1"):
+            return True
+        try:
+            info = info or engine.probe(video)
+            engine.relink_backups(video, engine.available(video, info, cfg),
+                                  engine._ours_by_lang(engine.embedded(info, cfg)), self.db, self.config_dir)
+        except (RuntimeError, engine.Skip, OSError) as e:
+            slog.warning("Original subtitles of %s: %s", video, e)
+            return False
+        return True
+
+    def _rescue_backups(self, orphans):
+        """before the originals of a video that is gone are deleted: is one of the library's files that video?
+        Returns the ones that may still belong to a file: those are kept."""
+        def size(b):
+            return b["kind"], str((b["meta"] or {}).get("vsize") if b["kind"] == "emb" else (b["written"] or "").split(":")[0])
+        sizes, doubt = {size(b) for b in orphans}, set()
+        cfg = self.effective_settings()
+        for path, vsig in self.db.q("select path, vsig from files"):
+            if self.stop.is_set():
+                return orphans
+            try:
+                found = {("emb", (vsig or "").split(":")[0])}
+                if any(kind == "ext" for kind, _ in sizes):
+                    found |= {("ext", str(os.path.getsize(x["path"]))) for x in engine.sidecars(path, cfg)}
+                if found & sizes:
+                    with self._path_lock(path):
+                        if not self._relink(path, cfg):
+                            doubt |= found & sizes
+            except OSError as e:
+                slog.debug("%s: %s", path, e)
+        return [b for b in orphans if size(b) in doubt]
+
     def _scan_file(self, video, cfg, rules, installed):
         vs = engine.sig(video)
         if not vs:
@@ -824,6 +889,8 @@ class App:
                 for lang, t in self.db.tracks(video).items():
                     if t["status"] == "done" and (t.get("stats") or {}).get("output") == "embedded" and lang not in present:
                         self.db.put_track(video, lang, status="missing", err="Dimmed track is missing")
+        if indexed and changed:
+            self._relink(video, cfg, pr)
         avail = engine.available(video, None, cfg)
         langs = sorted(set(info["embLangs"]) | set(avail) | set(self.db.backups(video)))
         if not known or known["vsig"] != vs or known["langs"] != langs or known["info"] != info:
@@ -1076,6 +1143,139 @@ class App:
         if sweep:
             plog.info("Subtitles downloaded in Plex: %d videos looked at, %d new subtitle(s) saved", len(keys), saved)
 
+    PLEX_LIST_ROWS = ("select path, group_concat(lang), max(updated) from tracks where status in ('done', 'undone') and "
+                      "(stats like '%\"output\": \"embedded\"%' or stats like '%\"output\": \"overwrite\"%')")
+
+    def check_plex_lists(self, full=False):
+        """Plex can keep listing the tracks a video had before Dimmarr rewrote it, mostly when both read it at the
+        same time. The dimmed subtitle is then shown (and selected) as whatever used to be in its place, such as
+        Chinese. Every rewritten video is compared a few times, the last time after Plex's nightly maintenance."""
+        p = self.plex()
+        if not p or not self.cfg.conn("plex")["refresh"]:
+            return
+        old, state = self.db.kv_get("plexLists", {}), {}     # path -> [dimmed at, looks done, failed tries, next try]
+        due, now = [], time.time()
+        for path, langs, updated in self.db.q(self.PLEX_LIST_ROWS + " group by path"):
+            passed = sum(now - (updated or 0) >= s for s in PLEX_LIST_CHECKS)
+            s = old.get(path)
+            if not s or s[0] != updated:
+                s = [updated, max(0, passed - 1), 0, 0]      # dimmed long ago: one look
+            state[path] = s
+            if full or (s[1] < passed and now >= s[3]):
+                due.append((path, set(langs.split(",")), max(passed, s[1])))
+        fixed = 0
+        try:
+            for path, langs, looks in due:
+                if self.stop.is_set():
+                    return
+                if path in self.playing():
+                    continue               # right after it
+                try:
+                    result = self._check_plex_list(p, path, langs)
+                except Exception as e:
+                    if self._unreachable(e):
+                        plog.debug("Plex's track lists could not be checked: %s", friendly(e))
+                        return             # the rest at the next look
+                    plog.debug("Track list of %s: %s", path, friendly(e))
+                    result = None
+                s = state[path]
+                if result is None and s[2] + 1 < PLEX_LIST_TRIES:      # a share that isn't mounted yet, a busy Plex...
+                    s[2:] = [s[2] + 1, now + 300 * 2 ** s[2]]
+                else:
+                    s[1:] = [looks, 0, 0]
+                    fixed += result is True
+        finally:
+            self.db.kv_set("plexLists", state)
+            if full or fixed:
+                plog.info("Track lists in Plex: %d videos looked at, %d corrected", len(due), fixed)
+
+    @staticmethod
+    def _unreachable(e):
+        """the server itself doesn't answer (or not to this token), as opposed to an error about one video"""
+        if isinstance(e, urllib.error.HTTPError):
+            return e.code in (401, 403, 502, 503)
+        return isinstance(e, (urllib.error.URLError, ConnectionError))
+
+    def _correct_plex_list(self, p, path):
+        """right after dimming, when the new subtitle can't be found in Plex: True when an old list was the reason"""
+        try:
+            row = self.db.q(self.PLEX_LIST_ROWS + " and path=? group by path", (path,))
+            return bool(row) and path not in self.playing() and \
+                self._check_plex_list(p, path, set(row[0][1].split(","))) is True
+        except Exception as e:
+            plog.debug("Track list of %s: %s", path, friendly(e))
+            return False
+
+    def _check_plex_list(self, p, path, langs):
+        """False: Plex lists the right subtitles for this video. True: it does now. None: can't tell yet"""
+        with self._plex_lists:
+            tracks = engine.embedded(engine.probe(path), self.cfg.data)
+            it = p.item(path)
+            if not it:
+                return None
+            waiting = self.db.kv_get("plexListChoices", {})  # choices to go back to once Plex has read the video
+            if p.lists_tracks(it[2], tracks, langs):
+                if path not in waiting:
+                    return False
+                self._restore_choices(p, path, tracks, waiting.pop(path), later=True)
+                self.db.kv_set("plexListChoices", waiting)
+                return True
+            chosen = {}
+            for name, tok in self._plex_accounts(p).items():
+                try:
+                    seen = p.item(path, tok)
+                    sel = next((s for s in seen[2] if s.get("selected") == "1"), None) if seen else None
+                except Exception as e:
+                    plog.debug("selection for %s: %s", name or "the owner", friendly(e))
+                    continue
+                if sel:
+                    chosen[name] = dict(sel)
+            waiting[path] = chosen
+            self.db.kv_set("plexListChoices", dict(list(waiting.items())[-200:]))
+            p.analyze(it[0])
+            for _ in range(15):
+                if self.stop.wait(PLEX_LIST_PAUSE):
+                    return None
+                it = p.item(path)
+                if it and p.lists_tracks(it[2], tracks, langs):
+                    break
+            else:
+                plog.info("Plex still lists the old subtitles of %s", path)
+                return None
+            plog.info("Plex listed the old subtitles of this video, corrected: %s", path)
+            self._restore_choices(p, path, tracks, chosen)
+            waiting.pop(path)
+            self.db.kv_set("plexListChoices", waiting)
+            return True
+
+    @staticmethod
+    def _plex_accounts(p):
+        """{name: token}, the owner under "" - without the others when plex.tv, which knows them, can't be reached"""
+        try:
+            return {"": None, **p.user_tokens()}
+        except Exception as e:
+            plog.debug("People you share with: %s", friendly(e))
+            return {"": None}
+
+    def _restore_choices(self, p, path, tracks, chosen, later=False):
+        """reading a video again moves its tracks under the choices people made: put those back"""
+        pc = self.cfg.conn("plex")
+        ours = {str(x["index"]) for x in tracks if x["ours"]}
+        accounts = self._plex_accounts(p) if any(chosen) else {"": None}
+        for name, sel in chosen.items():
+            if name not in accounts:
+                continue
+            dimmed = pc["select"] != "never" if name == "" else pc.get("others") == "dimmed"
+            try:
+                p.restore_choice(path, sel, ours, dimmed, accounts[name], later)
+            except Exception as e:
+                plog.debug("selection for %s: %s", name or "the owner", friendly(e))
+        if pc.get("others") == "original":
+            try:
+                self._keep_originals(p, path, self.cfg.data)
+            except Exception as e:
+                plog.debug("People you share with: %s", friendly(e))
+
     # ------------------------------------------------------------ library (for the UI)
     def _library_items(self, kind):
         """the series or movies: from Sonarr/Radarr when connected, else the folders under the library folders"""
@@ -1168,7 +1368,7 @@ class App:
         roots = [r["path"] for r in self.cfg["rootFolders"]]
         stats = {}
         def top(p):
-            for r in roots:
+            for r in sorted(roots, key=len, reverse=True):       # a library folder inside another one
                 if p.startswith(r + "/"):
                     return r + "/" + p[len(r) + 1:].split("/", 1)[0]
             return None
@@ -1317,8 +1517,14 @@ class App:
         gone = [p for p in self.db.backup_paths() if not os.path.exists(p)]
         for p in gone:
             self.forget_if_removed(p)
-        nb = 0
-        for b in self.db.orphaned_backups(older_than=time.time() - BACKUP_GRACE_DAYS * 86400):
+        nb, limit = 0, time.time() - BACKUP_GRACE_DAYS * 86400
+        orphans = self.db.orphaned_backups(older_than=limit)
+        if orphans and len(self.roots()) < len(self.cfg["rootFolders"]):
+            orphans = []                   # a library folder is offline: the video may be there
+        if orphans:
+            keep = {b["backup"] for b in self._rescue_backups(orphans)}
+            orphans = [b for b in self.db.orphaned_backups(older_than=limit) if b["backup"] not in keep]
+        for b in orphans:
             engine.remove_backup(self.db, b["path"], b)
             nb += 1
         if nb:
@@ -1438,7 +1644,10 @@ class App:
         tmp = os.path.join(self.config_dir, "tmp")
         if os.path.isdir(tmp):
             for f in os.listdir(tmp):
-                if not re.fullmatch(r"(?:conv-\d+\.srt|(?:col|orig)-\d+-[\w-]+\.(?:srt|ass|sup|vtt)|pic-\d+-\d+|backup-[a-z0-9_]{8}\.zip(?:\.db)?)", f):
+                if re.fullmatch(r"export-[a-z0-9_]{8}", f):          # an interrupted backup download: has the settings
+                    shutil.rmtree(os.path.join(tmp, f), ignore_errors=True); n += 1
+                    continue
+                if not re.fullmatch(r"(?:conv-\d+\.(?:srt|ass|ssa|vtt)|(?:col|orig)-\d+-[\w-]+\.(?:srt|ass|sup|vtt)|pic-\d+-\d+|backup-[a-z0-9_]{8}\.zip(?:\.db)?)", f):
                     continue
                 try:
                     os.remove(os.path.join(tmp, f)); n += 1
@@ -1456,6 +1665,15 @@ class App:
                             log.warning("Restored %s after an interrupted replace", video)
                         else:
                             log.warning("Found %s next to %s - left alone, please check", f, video)
+                    elif (f.startswith(".") and f.endswith(".dimmarr.done") and      # replaced, checked and complete
+                          f[:-len(".dimmarr.done")].lower().endswith(engine.VIDEO_EXTS + engine.SUB_EXTS)):
+                        try:
+                            if os.path.exists(os.path.join(d, f[1:-len(".dimmarr.done")])):
+                                os.remove(p); n += 1
+                            else:
+                                log.warning("Found %s, but not the file that replaced it - left alone, please check", p)
+                        except OSError:
+                            pass
                     elif re.fullmatch(r"\..+\.[a-z0-9_]{8}\.dimmarr\.tmp(?:\.mkv)?", f):
                         try:
                             os.remove(p); n += 1

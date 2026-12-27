@@ -1,5 +1,5 @@
 """HTTP server: the single-page UI, the login page and the JSON API (/api/v1, X-Api-Key or session)."""
-import base64, hashlib, hmac, ipaddress, json, logging, mimetypes, os, secrets, shutil, tempfile, threading, time, urllib.parse, zipfile
+import base64, hashlib, hmac, ipaddress, json, logging, mimetypes, os, re, secrets, shutil, tempfile, threading, time, urllib.parse, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, engine, languages as L, logs
@@ -81,6 +81,24 @@ def is_local(ip):
     except ValueError:
         return False
 
+def is_home_name(host):
+    """an address or a name that only a home network can hand out. A website can point its own (public) name at
+    this server, and the browser of someone at home then lets that site read what it finds here."""
+    host = (host or "").strip().lower()
+    host = host[1:].split("]")[0] if host.startswith("[") else host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    host = host.rstrip(".")
+    try:
+        ipaddress.ip_address(host.split("%")[0])
+        return True
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".localdomain", ".home.arpa",
+                                                 ".localhost"))
+
+def local_path(to):
+    """where to go after signing in: a path on this server, never another site"""
+    ok = to and to.startswith("/") and not to.startswith("//") and "\\" not in to and to.isprintable()
+    return to if ok else "/"
+
 class Api(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -93,6 +111,7 @@ def make_handler(app):
     if base and not base.startswith("/"):
         base = "/" + base
     login_fail = {}            # ip -> [timestamps]
+    login_lock = threading.Lock()
 
     def session_token(user):
         exp = int(time.time()) + SESSION_DAYS * 86400
@@ -102,7 +121,7 @@ def make_handler(app):
 
     def session_ok(tok):
         try:
-            user, exp, sig = base64.urlsafe_b64decode(tok.encode()).decode().split("|")
+            user, exp, sig = base64.urlsafe_b64decode(tok.encode()).decode().rsplit("|", 2)
             msg = f"{user}|{exp}|{cfg['passwordHash'][-16:]}"
             good = hmac.new(cfg["sessionSecret"].encode(), msg.encode(), hashlib.sha256).hexdigest()
             return hmac.compare_digest(sig, good) and int(exp) > time.time() and user == cfg["username"]
@@ -138,7 +157,7 @@ def make_handler(app):
         def ui_authed(self):
             if cfg["authMethod"] != "forms":
                 return True
-            if cfg["authRequired"] == "local" and is_local(self.ip()):
+            if cfg["authRequired"] == "local" and is_local(self.ip()) and is_home_name(self.headers.get("Host")):
                 return True
             return session_ok(self.cookies().get("dimmarr_session", ""))
 
@@ -185,7 +204,7 @@ def make_handler(app):
             return "; Secure" if self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https" else ""
 
         def redirect(self, to, headers=None):
-            h = {"Location": to}
+            h = {"Location": re.sub(r"[\x00-\x1f\x7f]", "", to)}
             h.update(headers or {})
             self.send(302, b"", "text/plain", h)
 
@@ -298,23 +317,24 @@ def make_handler(app):
         def login(self):
             ip = self.ip()
             now = time.time()
-            fails = [t for t in login_fail.get(ip, []) if now - t < 300]
-            if len(fails) >= 10:
+            with login_lock:               # counted before the (slow) check, so many at once don't slip through
+                fails = [t for t in login_fail.get(ip, []) if now - t < 300]
+                locked = len(fails) >= 10
+                if not locked:
+                    login_fail[ip] = fails + [now]
+            if locked:
                 log.warning("Login blocked for %s (too many attempts)", ip)
                 return self.redirect(base + "/login?error=locked")
             b = self.body()
             user, pw = b.get("username", ""), b.get("password", "")
             if cfg["authMethod"] == "forms" and user == cfg["username"] and check_password(pw, cfg["passwordHash"]):
-                login_fail.pop(ip, None)
+                with login_lock:
+                    login_fail.pop(ip, None)
                 age = SESSION_DAYS * 86400 if b.get("rememberMe") else None
                 cookie = f"dimmarr_session={session_token(user)}; Path=/; HttpOnly; SameSite=Lax" + \
                          (f"; Max-Age={age}" if age else "") + self.secure()
                 log.info("Login: %s from %s", user, ip)
-                ret = b.get("returnUrl") or "/"
-                if not ret.startswith("/") or ret.startswith("//"):
-                    ret = "/"
-                return self.redirect(base + ret, {"Set-Cookie": cookie})
-            login_fail[ip] = fails + [now]
+                return self.redirect(base + local_path(b.get("returnUrl")), {"Set-Cookie": cookie})
             log.warning("Failed login for '%s' from %s", user, ip)
             return self.redirect(base + "/login?error=1")
 

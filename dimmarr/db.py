@@ -23,6 +23,7 @@ create table if not exists backups(
     path text, lang text, kind text, orig text, backup text, meta text, written text, created real,
     whash text, orphaned real, primary key(path, lang));
 create index if not exists backups_whash on backups(whash);
+create table if not exists outputs(hash text, lang text, primary key(hash, lang)) without rowid;
 """
 
 def merge_langs(a, b):
@@ -57,6 +58,9 @@ class DB:
         self.c.execute("create index if not exists queue_path on queue(path,prio)")
         self.lock = threading.RLock()
         self.claimed = set()
+        # subtitle files written before their contents were noted on their own (see put_output)
+        self.x("insert or ignore into outputs select colored_hash, lang from tracks where colored_hash is not null "
+               "and stats like '%\"output\": \"external\"%'")
         # Retain evidence for pre-ID embedded replacements before orphan cleanup removes their old tracks.
         for path, lang, meta, digest, stats in self.q(
                 "select path,lang,meta,colored_hash,stats from backups join tracks using(path,lang) "
@@ -153,6 +157,20 @@ class DB:
 
     def dimmed_paths(self):
         return [r[0] for r in self.q("select distinct path from tracks where status='done' order by path")]
+
+    def put_output(self, digest, lang):
+        """the contents of a dimmed subtitle file, noted before it is written. It is still known as Dimmarr's when
+        its record is missing: after an interrupted job, or in a folder that was renamed."""
+        self.x("insert or ignore into outputs values(?,?)", (digest, lang))
+
+    def is_output(self, digest, lang):
+        return bool(self.q("select 1 from outputs where hash=? and lang=?", (digest, lang)))
+
+    def move_tracks(self, old, new):
+        """a renamed video keeps its records, unless there are some for the new name already"""
+        with self.lock:
+            if not self.q("select 1 from tracks where path=? limit 1", (new,)):
+                self.x("update tracks set path=? where path=?", (new, old))
 
     def put_track(self, path, lang, **kw):
         with self.lock:

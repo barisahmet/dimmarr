@@ -364,7 +364,9 @@ class Plex:
         if not t:
             return None
         x = self.req("GET", f"/library/sections/{sec['key']}/all", token, type=t, file=pp)
-        v = x.find("Video") if x is not None else None
+        # a comma in the name means "or" to Plex, escaped or not: the answer can hold other videos too
+        v = next((v for v in x.findall("Video") if any(part.get("file") == pp for part in v.iter("Part"))), None) \
+            if x is not None else None
         if v is None:
             return None
         meta = self.req("GET", f"/library/metadata/{v.get('ratingKey')}", token)
@@ -379,6 +381,46 @@ class Plex:
         sec = self.section_for(pp)
         if sec:
             self.req("GET", f"/library/sections/{sec['key']}/refresh", path=os.path.dirname(pp))
+
+    def analyze(self, key):
+        """have Plex read the tracks of this video again"""
+        self.req("PUT", f"/library/metadata/{key}/analyze")
+
+    @staticmethod
+    def lists_tracks(subs, tracks, langs):
+        """does Plex's list of subtitles match the file? tracks: the ones in the video (engine.embedded). Only the
+        languages Dimmarr worked on are compared, and only Dimmarr's own tracks by title and kind."""
+        listed = {s["index"]: s for s in subs if s.get("index") and not s.get("key") and not s.get("file")
+                  and (L.normalize(s.get("languageCode")) or "und") in langs}
+        want = {str(x["index"]): x for x in tracks if (x["lang"] or "und") in langs}
+        def same(s, x):
+            return (s.get("title") or "") == x["title"] and (s.get("forced") == "1") == x["forced"] and \
+                (s.get("hearingImpaired") == "1") == x["hi"]
+        return listed.keys() == want.keys() and all(same(listed[i], x) for i, x in want.items() if x["ours"])
+
+    def restore_choice(self, local, chosen, ours, dimmed, token=None, later=False):
+        """after Plex read a video's tracks again: a choice stays with its place in the list, where another language
+        can be now. Go back to the language that was chosen. chosen: the stream as it was listed before; ours: the
+        indexes of Dimmarr's tracks; dimmed: whether this account gets the dimmed one; later: not right after it,
+        so the viewer may have made a new choice meanwhile. Returns True when the choice was changed."""
+        lang = L.normalize(chosen.get("languageCode"))
+        if not lang or (chosen.get("index") in ours and not chosen.get("key")):
+            return False                   # the dimmed one, which only went by another name
+        it = self.item(local, token)
+        if not it:
+            return False
+        now = next((s for s in it[2] if s.get("selected") == "1"), {})
+        if L.normalize(now.get("languageCode")) == lang or (later and now.get("id") != chosen.get("id")):
+            return False
+        same = [s for s in it[2] if L.normalize(s.get("languageCode")) == lang]
+        if not same:
+            return False
+        def differs(s):
+            return (s.get("forced") != chosen.get("forced"), (not s.get("key") and s.get("index") in ours) != dimmed,
+                    (s.get("title") or "") != (chosen.get("title") or ""),
+                    s.get("hearingImpaired") != chosen.get("hearingImpaired"))
+        self.req("PUT", f"/library/parts/{it[1]}", token, subtitleStreamID=min(same, key=differs).get("id"))
+        return True
 
     def selection(self, local, token=None):
         it = self.item(local, token)
