@@ -33,6 +33,11 @@ TR = srt([("00:00:01,000", "00:00:03,000", "Karanlıkta bir satır"), ("00:00:04
 ES = srt([("00:00:01,000", "00:00:03,000", "Una línea oscura"), ("00:00:04,000", "00:00:05,000", "dos"),
           ("00:00:06,000", "00:00:07,000", "tres"), ("00:00:12,000", "00:00:14,000", "Una línea clara"), ("00:00:15,000", "00:00:16,000", "fin")])
 
+# TR after a sync: every line a second and a half later, still in the same half of the clip
+TR_SYNCED = srt([("00:00:02,500", "00:00:04,500", "Karanlıkta bir satır"), ("00:00:05,500", "00:00:06,500", "İkinci"),
+                 ("00:00:07,500", "00:00:08,500", "Üçüncü"), ("00:00:13,500", "00:00:15,500", "Aydınlıkta bir satır"),
+                 ("00:00:16,500", "00:00:17,500", "Son")])
+
 def setUpModule():
     os.makedirs(SRC)
     with open(f"{SRC}/es.srt", "w") as f:
@@ -918,6 +923,203 @@ class Engine(unittest.TestCase):
         self.assertEqual(self.cover(v), want)
         self.assertEqual([c for c in calls if "image2" in c], [], "covers are read without going through the video")
 
+    def test_42_an_unfinished_video_does_not_look_like_a_video(self):
+        # Sonarr and Radarr take every video file in the folder for an episode or a film, hidden ones too. A scan
+        # during a remux put the unfinished file in the episode's place, and Bazarr went on looking for it.
+        v = self.video()
+        seen, real = [], E._mux
+        def mux(cmd):
+            real(cmd)
+            seen.append([f for f in os.listdir(self.lib) if f.lower().endswith(E.VIDEO_EXTS)])
+        with patch.object(E, "_mux", mux):
+            self.run_(v)
+            E.undo(v, self.cfg, self.db, self.state)
+        self.assertEqual(seen, [["Show - S01E01.mkv"], ["Show - S01E01.mkv"]])
+
+    def replaced_during(self, step, v, *versions):
+        """every time E.<step> has run, the next version of the Turkish subtitle arrives the way Bazarr delivers a
+        synced one: a new file, moved over the old one. Returns a list with one entry per call of the step."""
+        real, calls, left = getattr(E, step), [], list(versions)
+        def wrapped(*a, **k):
+            out = real(*a, **k)
+            calls.append(step)
+            if left:
+                new = os.path.join(self.d, "synced.srt")
+                wr(new, left.pop(0))
+                os.replace(new, os.path.splitext(v)[0] + ".tr.srt")
+            return out
+        p = patch.object(E, step, wrapped)
+        p.start(); self.addCleanup(p.stop)
+        return calls
+
+    def test_43_a_subtitle_replaced_during_the_remux_is_read_again(self):
+        # Bazarr saves a download, syncs it, and saves it again: the video kept the lines at their old times
+        v = self.video()
+        self.replaced_during("_mux", v, TR_SYNCED)
+        res = self.run_(v)
+        self.assertEqual([e[:2] for e in res.events], [("tr", "processed")])
+        s = subs(v)
+        self.assertEqual(len(s), 1)
+        self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, s[0]["index"]))
+        self.assertEqual([f for f in os.listdir(self.lib) if f.startswith(".")], [], "no temp files left")
+        with self.assertRaisesRegex(E.Skip, "up to date"):
+            self.run_(v)
+
+    def test_44_a_subtitle_replaced_while_measuring_costs_no_extra_remux(self):
+        v = self.video()
+        self.replaced_during("load_or_measure", v, TR_SYNCED)
+        remuxes = self.replaced_during("_mux", v)
+        self.run_(v)
+        self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, subs(v)[0]["index"]))
+        self.assertEqual(len(remuxes), 1, "a big video is written for minutes: not for lines already known to be old")
+
+    def test_45_a_subtitle_that_keeps_changing_is_left_for_later(self):
+        v = self.video()
+        before = E.sig(v)
+        self.replaced_during("_mux", v, *[TR.replace("Son", f"Son {n}") for n in range(20)])
+        with self.assertRaisesRegex(E.Skip, "^defer:"):
+            self.run_(v)
+        self.assertEqual(E.sig(v), before, "the video is as it was")
+        self.assertEqual([f for f in os.listdir(self.lib) if f.startswith(".")], [], "no temp files left")
+
+    def test_46_a_subtitle_deleted_during_the_remux_is_not_put_into_the_video(self):
+        v = self.video()
+        before, real = E.sig(v), E._mux
+        def mux(cmd):
+            real(cmd)
+            os.remove(os.path.splitext(v)[0] + ".tr.srt")
+        with patch.object(E, "_mux", mux), self.assertRaisesRegex(E.Skip, "no subtitles"):
+            self.run_(v)
+        self.assertEqual(E.sig(v), before, "the video is as it was")
+
+    def test_47_starting_over_still_moves_the_other_original_out(self):
+        # the Spanish original goes into a file; done before starting over, it would stay in the video as well
+        v = self.video("emb_es.mkv")
+        self.cfg.update(originalHandling="extract")
+        self.replaced_during("_mux", v, TR_SYNCED)
+        self.run_(v)
+        tracks = {tg(x)["language"]: x for x in subs(v)}
+        self.assertEqual([tg(x).get("dimmarr") for x in subs(v)], ["1", "1"], "only the two dimmed tracks")
+        self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, tracks["tur"]["index"]))
+        self.assertIn("Una línea oscura", rd(os.path.splitext(v)[0] + ".es.srt"))
+
+    def test_48_starting_over_keeps_one_original_of_a_replaced_track(self):
+        # the Spanish original is put aside before the video is written: not lost and not kept twice
+        v = self.video("emb_es.mkv")
+        original = extract(v, subs(v)[0]["index"])
+        self.run_(v, job_langs=["tr"])
+        wr(os.path.splitext(v)[0] + ".tr.srt", TR.replace("Son", "Bitti"))
+        self.cfg["overwriteEmbedded"] = "replace"
+        remuxes = self.replaced_during("_mux", v, TR_SYNCED)
+        self.run_(v, output="overwrite")
+        self.assertEqual(len(remuxes), 2, "started over once")
+        backups = self.db.backups(v)
+        self.assertEqual(list(backups), ["es"])
+        self.assertEqual(len(os.listdir(os.path.dirname(backups["es"]["backup"]))), 1)
+        E.undo(v, self.cfg, self.db, self.state)
+        self.assertEqual([tg(x).get("dimmarr") for x in subs(v)], [None])
+        self.assertEqual(extract(v, subs(v)[0]["index"]), original)
+
+    def dimmed_turkish_and_a_spanish_file(self):
+        """a video that has its dimmed Turkish track, a newer Turkish subtitle, and a Spanish one to overwrite"""
+        v = self.video()
+        self.run_(v)
+        base = os.path.splitext(v)[0]
+        wr(base + ".tr.srt", TR.replace("Son", "Bitti"))
+        wr(base + ".es.srt", ES)
+        return v, base + ".es.srt"
+
+    def test_49_starting_over_keeps_one_original_of_an_overwritten_file(self):
+        v, es = self.dimmed_turkish_and_a_spanish_file()
+        remuxes = self.replaced_during("_mux", v, TR_SYNCED)
+        self.run_(v, output="overwrite")
+        self.assertEqual(len(remuxes), 2, "started over once")
+        self.assertIn("<font", rd(es))
+        self.assertEqual(len(os.listdir(os.path.dirname(self.db.backups(v)["es"]["backup"]))), 1)
+        E.undo(v, self.cfg, self.db, self.state)
+        self.assertEqual(rd(es), ES)
+
+    def test_50_a_job_put_off_before_anything_was_overwritten_leaves_no_copies(self):
+        v, es = self.dimmed_turkish_and_a_spanish_file()
+        self.replaced_during("_mux", v, *[TR.replace("Son", f"Son {n}") for n in range(20)])
+        with self.assertRaisesRegex(E.Skip, "^defer:"):
+            self.run_(v, output="overwrite")
+        self.assertEqual(rd(es), ES)
+        self.assertEqual(self.db.backups(v), {})
+        self.assertEqual([f for _, _, files in os.walk(os.path.join(self.state, "backups")) for f in files], [])
+
+    def test_51_a_failure_after_one_file_was_overwritten_keeps_its_original(self):
+        v = self.video()
+        es = os.path.splitext(v)[0] + ".es.srt"
+        wr(es, ES)
+        real = E.commit
+        def commit(out, target, expected):
+            if target.endswith(".tr.srt"):
+                raise RuntimeError("the disk is full")
+            return real(out, target, expected)
+        with patch.object(E, "commit", commit), self.assertRaisesRegex(RuntimeError, "the disk is full"):
+            self.run_(v, output="overwrite")
+        self.assertIn("<font", rd(es), "Spanish comes first and was overwritten")
+        E.undo(v, self.cfg, self.db, self.state)
+        self.assertEqual(rd(es), ES)
+
+    def test_52_the_copy_of_an_original_that_has_gone_meanwhile_is_kept(self):
+        v, es = self.dimmed_turkish_and_a_spanish_file()
+        self.replaced_during("_mux", v, TR_SYNCED)
+        real = E._mux
+        def mux(cmd):
+            real(cmd)
+            if os.path.exists(es):
+                os.remove(es)
+        with patch.object(E, "_mux", mux):
+            self.assertEqual([e[:2] for e in self.run_(v, output="overwrite").events], [("tr", "processed")])
+        copies = [os.path.join(d, f) for d, _, files in os.walk(os.path.join(self.state, "backups")) for f in files]
+        self.assertEqual([rd(f) for f in copies], [ES])
+
+    def test_53_a_failure_never_takes_a_backup_that_is_in_use(self):
+        # files that an earlier installation dimmed: without bold, dimming them again changes nothing, byte for byte
+        self.cfg["bold"] = False
+        v = self.video()
+        es = os.path.splitext(v)[0] + ".es.srt"
+        wr(es, ES)
+        self.run_(v, output="overwrite")
+        dimmed = rd(es)
+        self.db.c.close()
+        shutil.rmtree(self.state)
+        os.makedirs(self.state)
+        self.db = DB(os.path.join(self.state, "db"))
+        real = E.commit
+        def commit(out, target, expected):
+            if target.endswith(".tr.srt"):
+                raise RuntimeError("the disk is full")
+            return real(out, target, expected)
+        with patch.object(E, "commit", commit), self.assertRaisesRegex(RuntimeError, "the disk is full"):
+            self.run_(v, output="overwrite")
+        self.assertEqual(rd(es), dimmed)
+        self.assertEqual(rd(self.db.backups(v)["es"]["backup"]), dimmed)
+        self.assertEqual([e[:2] for e in self.run_(v, output="overwrite").events if e[0] == "tr"], [("tr", "processed")])
+
+    def test_54_a_subtitle_replaced_while_the_media_server_answers(self):
+        # Plex is asked whether the video is being watched, the last time right before it is replaced
+        for n in (1, 2, 3):
+            with self.subTest(question=n):
+                v = self.video(name=f"Show - S01E0{n}.mkv")
+                asked = []
+                def is_playing(_):
+                    asked.append(1)
+                    if len(asked) == n:
+                        wr(os.path.splitext(v)[0] + ".tr.srt", TR_SYNCED)
+                    return False
+                self.run_(v, is_playing=is_playing)
+                self.assertGreaterEqual(len(asked), n)
+                self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, subs(v)[0]["index"]))
+
+    def test_55_a_subtitle_replaced_while_the_new_video_goes_to_the_disk(self):
+        v = self.video()
+        self.replaced_during("sync", v, TR_SYNCED)
+        self.run_(v)
+        self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, subs(v)[0]["index"]))
+
     def test_24_embedded_track_is_only_read_when_there_is_work(self):
         v = self.video("emb_es.mkv", tr=False)
         calls = []
@@ -1213,6 +1415,7 @@ class Regressions(unittest.TestCase):
         new = old.with_suffix(".ass")
         self.assertTrue(new.exists())
         self.assertFalse(old.exists())
+        time.sleep(0.02)                  # Linux records changes in steps of 4 ms: an edit in the same step goes unseen
         new.write_text("edited subtitle")
         self.app.scan()
         self.assertEqual(self.db.tracks(v)["tr"]["status"], "conflict")
@@ -1479,12 +1682,14 @@ class Regressions(unittest.TestCase):
 
     def test_cleanup_only_removes_generated_temporaries(self):
         v = self.x.video()
-        generated = Path(E.tmp_beside(v, ".dimmarr.tmp.mkv"))
+        generated = Path(E.tmp_beside(v, ".dimmarr.tmp"))
+        older = Path(E.tmp_beside(v, ".dimmarr.tmp.mkv"))              # the name in versions up to 0.3.8
         unrelated = Path(self.x.lib) / ".my.dimmarr.tmp.notes"
         unrelated.write_text("keep")
         self.app.cleanup_leftovers()
         self.assertTrue(unrelated.exists())
         self.assertFalse(generated.exists())
+        self.assertFalse(older.exists())
 
     def test_scan_handles_old_timestamps_and_preserved_modification_time(self):
         v = self.x.video()

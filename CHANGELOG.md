@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.9
+
+- Fixed subtitles that could end up out of sync when Bazarr adjusted them while Dimmarr was working on the video, and Sonarr or Radarr mistaking an unfinished file for an episode or movie.
+
 ## 0.3.8
 
 - Bug fixes and improvements

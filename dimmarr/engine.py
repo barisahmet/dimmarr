@@ -935,6 +935,15 @@ def _delete_backup_file(path):
     except OSError:
         pass
 
+def _drop_copy(pl):
+    """delete the copy of a file that was going to be overwritten and was not. It stays when that file is no longer
+    there as it was: this could be the last copy."""
+    try:
+        if file_hash(pl["src_file"]) == pl["sourceHash"]:
+            _delete_backup_file(pl["new_backup"])
+    except OSError:
+        pass
+
 def remove_backup(db, video, b):
     """A housekeeping snapshot may be stale after a move or a replacement."""
     with db.lock:
@@ -1151,8 +1160,9 @@ def _write_beside(target, text, st, mode, temp_files):
 
 # -copyts: every input keeps its own times. Without it ffmpeg moves each input to start at zero, and a subtitle
 # added to a video that starts later than zero would be that much late.
+# -f: the output's name does not say that it is an MKV (see tmp_beside).
 MUX_ARGS = ["-c", "copy", "-copy_unknown", "-map_metadata", "0", "-map_chapters", "0", "-max_muxing_queue_size", "9999",
-            "-copyts"]
+            "-copyts", "-f", "matroska"]
 
 # Subtitle packets do not always sit in a video in the order they are shown: some discs deliver a picture
 # subtitle ahead of its time, and MKV files made from them keep that order. ffmpeg insists on a decode time that
@@ -1165,6 +1175,20 @@ SUB_TIMES = ["-copyts", "-bsf:s", r"setts=dts=max(PREV_OUTDTS\,min(PTS\,max(st(0
 
 class CannotRewrite(RuntimeError):
     """ffmpeg cannot write this video again without changing the timing of a subtitle track in it"""
+
+class SubtitleChanged(RuntimeError):
+    """a subtitle was replaced while its lines were on their way into the video"""
+
+def _check_sources(plan):
+    """Bazarr saves a download, syncs it and saves it again. A track made from the first version would keep the old
+    times, and nothing about the video would show it."""
+    for pl in plan:
+        try:
+            same = file_hash(pl["src_file"]) == pl["sourceHash"]
+        except FileNotFoundError:
+            same = False
+        if not same:
+            raise SubtitleChanged(f"[{pl['lang']}] subtitle changed while processing")
 
 def _mux(cmd):
     """write a video again with ffmpeg (cmd ends with the output file); anything but an exact copy of the
@@ -1326,12 +1350,18 @@ def process(video, cfg, db, state_dir, **kw):
     a language that already has one is updated in the form it has, so there are never two.
     settle: wait while the video changed a moment ago (found by a scan: it may still be copying). Not for files
     Sonarr/Radarr/Bazarr announced or the user started: those are complete."""
-    try:
-        return _process(video, cfg, db, state_dir, **kw)
-    except CannotRewrite as e:
-        # noted for this file by _process: from now on it is treated like a video that cannot hold a new track
-        log.warning("  %s. The video is left as it is; dimmed subtitles are written next to it.", e)
-        return _process(video, cfg, db, state_dir, **kw)
+    for tries_left in (2, 1, 0):
+        try:
+            try:
+                return _process(video, cfg, db, state_dir, **kw)
+            except CannotRewrite as e:
+                # noted for this file by _process: from now on it is treated like a video that cannot hold a new track
+                log.warning("  %s. The video is left as it is; dimmed subtitles are written next to it.", e)
+                return _process(video, cfg, db, state_dir, **kw)
+        except SubtitleChanged as e:
+            if not tries_left:
+                raise Skip("defer:the subtitle keeps changing") from e
+            log.info("  %s: starting over with the new one", e)
 
 def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=lambda p: False, style_fp="",
              output=None, settle=True, automatic=False, excluded=()):
@@ -1405,6 +1435,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             measuring["error"] = e
         measuring["seconds"] = round(time.time() - tm, 1)
     current_lang = None
+    publishing = False            # True once files start to be replaced, one language after the other
     try:
         for lang in sorted(langs):
             current_lang = lang
@@ -1565,6 +1596,8 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
             return res
         if sig(video) != vsig0:
             raise RuntimeError("video changed during processing")
+        emb_plan = [pl for pl in plan if pl["mode"] == "embedded" or (pl["ow"] or {}).get("kind") == "emb"]
+        _check_sources(emb_plan)               # a big video is not written for lines already known to be old
         # Preserve the original before committing a replacement. Roll back prepared records on failure.
         for pl in plan:
             if pl["mode"] == "overwrite" and not pl["backup"]:
@@ -1584,7 +1617,6 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                 meta = pl["ow"]["meta"] = dict(pl["backup"]["meta"] or {})
                 meta.update(id=secrets.token_hex(16), originalHash=pl["sourceHash"], cueCount=pl["stats"]["lines"])
                 db.put_backup(video, pl["lang"], "emb", None, pl["backup"]["backup"], meta, None)
-        emb_plan = [pl for pl in plan if pl["mode"] == "embedded" or (pl["ow"] or {}).get("kind") == "emb"]
         if emb_plan:
             try:
                 out_sig = _remux(video, info, emb, emb_plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_files, is_playing)
@@ -1598,6 +1630,7 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
                 if b["kind"] == "emb" and not b["orphaned"]:
                     db.put_backup(video, b["lang"], "emb", None, b["backup"], dict(b["meta"] or {}, vsize=vsize), None)
         expected_video = out_sig if res.remuxed else vsig0
+        publishing = True
         for pl in plan:
             current_lang = lang = pl["lang"]
             old_out = pl["old_out"]
@@ -1693,6 +1726,10 @@ def _process(video, cfg, db, state_dir, job_langs=None, force=False, is_playing=
     except Exception as e:
         if current_lang and hasattr(e, "__dict__"):
             e.dimmarr_lang = current_lang
+        if not publishing:
+            for pl in plan:
+                if "prior" not in pl and pl.get("new_backup"):
+                    _drop_copy(pl)
         # Only roll back a prepared embedded backup if the old MKV is still in place.
         if not res.remuxed and sig(video) == vsig0:
             with db.lock:
@@ -1783,7 +1820,7 @@ def undo(video, cfg, db, state_dir, job_langs=None, is_playing=lambda p: False, 
                     raise RuntimeError(f"[{b['lang']}] incomplete original backup")
                 originals[b["lang"]] = cues
                 last_end = max([last_end] + [e for _, e, _ in cues])
-            out = tmp_beside(video, ".dimmarr.tmp.mkv")
+            out = tmp_beside(video, ".dimmarr.tmp")
             temp_files.append(out)
             cmd = _remux_cmd(video, info, drop, [(b["backup"], (b["meta"] or {}).get("format", "srt")) for b in adds],
                              _read_pictures(video, info, tmpdir, temp_files))
@@ -1901,7 +1938,9 @@ def emb_rules(cfg):
     return [bool(cfg["skipForced"]), bool(cfg["includeUndetermined"]), bool(cfg.get("pictureSubtitles"))]
 
 def tmp_beside(path, suffix):
-    """a new, private temporary file next to path (exclusive create: never an existing file or symlink)"""
+    """a new, private temporary file next to path (exclusive create: never an existing file or symlink).
+    suffix: never that of a video. Sonarr and Radarr take every video file in the folder, hidden ones too, so a scan
+    during a remux would put the unfinished file in the episode's place."""
     d, n = os.path.split(path)
     fd, tmp = tempfile.mkstemp(prefix="." + n + ".", suffix=suffix, dir=d)
     os.close(fd)
@@ -2016,7 +2055,7 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
         cp = os.path.join(tmpdir, f"col-{tid}-{pl['lang']}.{pl['fmt']}")
         _save(cp, pl["colored"]); temp_files.append(cp)
         sub_files.append((cp, pl["fmt"]))
-    out = tmp_beside(video, ".dimmarr.tmp.mkv")
+    out = tmp_beside(video, ".dimmarr.tmp")
     temp_files.append(out)
     cmd = _remux_cmd(video, info, drop, sub_files, _read_pictures(video, info, tmpdir, temp_files))
     # subtitle output order: kept tracks (input order), then new ones (plan order)
@@ -2071,7 +2110,9 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
         elif not stream["added"]:
             raise RuntimeError(f"[{pl['lang']}] could not verify added track")
     _in_place(out)
+    sync(out)                             # takes a while for a big video: the last checks come after it
     _check_write(video, vsig0, is_playing)
+    _check_sources(plan)
     for pl in plan:                       # originals go next to the video only once the new MKV is good
         if pl["extract_to"]:
             tmp = tmp_beside(pl["extract_to"], ".dimmarr.tmp")
@@ -2085,6 +2126,8 @@ def _remux(video, info, emb, plan, ours_by_lang, cfg, st, vsig0, tmpdir, temp_fi
     _own(out, st, st.st_mode & 0o7777)
     out_sig = sig(out)                    # rename/link keep inode, size and mtime
     _check_write(video, vsig0, is_playing)
+    if not any(pl["extract_to"] for pl in plan):      # an original was moved out: too late to start over
+        _check_sources(plan)
     commit(out, video, vsig0)
     log.info("  remuxed in %.0fs", time.time() - t)
     return out_sig
