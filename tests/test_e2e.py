@@ -952,6 +952,12 @@ class Engine(unittest.TestCase):
         p.start(); self.addCleanup(p.stop)
         return calls
 
+    def first_line(self, v):
+        """the second at which the Turkish track inside the video starts, as stored there: extracted times count from
+        the start of the video, which older versions of ffmpeg put some milliseconds off zero"""
+        track = [x for x in subs(v) if tg(x)["language"] == "tur"][0]
+        return round(float(packets(v, track["index"])[0][0]), 3)
+
     def test_43_a_subtitle_replaced_during_the_remux_is_read_again(self):
         # Bazarr saves a download, syncs it, and saves it again: the video kept the lines at their old times
         v = self.video()
@@ -960,7 +966,7 @@ class Engine(unittest.TestCase):
         self.assertEqual([e[:2] for e in res.events], [("tr", "processed")])
         s = subs(v)
         self.assertEqual(len(s), 1)
-        self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, s[0]["index"]))
+        self.assertEqual(self.first_line(v), 2.5)
         self.assertEqual([f for f in os.listdir(self.lib) if f.startswith(".")], [], "no temp files left")
         with self.assertRaisesRegex(E.Skip, "up to date"):
             self.run_(v)
@@ -970,7 +976,7 @@ class Engine(unittest.TestCase):
         self.replaced_during("load_or_measure", v, TR_SYNCED)
         remuxes = self.replaced_during("_mux", v)
         self.run_(v)
-        self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, subs(v)[0]["index"]))
+        self.assertEqual(self.first_line(v), 2.5)
         self.assertEqual(len(remuxes), 1, "a big video is written for minutes: not for lines already known to be old")
 
     def test_45_a_subtitle_that_keeps_changing_is_left_for_later(self):
@@ -998,9 +1004,8 @@ class Engine(unittest.TestCase):
         self.cfg.update(originalHandling="extract")
         self.replaced_during("_mux", v, TR_SYNCED)
         self.run_(v)
-        tracks = {tg(x)["language"]: x for x in subs(v)}
         self.assertEqual([tg(x).get("dimmarr") for x in subs(v)], ["1", "1"], "only the two dimmed tracks")
-        self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, tracks["tur"]["index"]))
+        self.assertEqual(self.first_line(v), 2.5)
         self.assertIn("Una línea oscura", rd(os.path.splitext(v)[0] + ".es.srt"))
 
     def test_48_starting_over_keeps_one_original_of_a_replaced_track(self):
@@ -1112,13 +1117,13 @@ class Engine(unittest.TestCase):
                     return False
                 self.run_(v, is_playing=is_playing)
                 self.assertGreaterEqual(len(asked), n)
-                self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, subs(v)[0]["index"]))
+                self.assertEqual(self.first_line(v), 2.5)
 
     def test_55_a_subtitle_replaced_while_the_new_video_goes_to_the_disk(self):
         v = self.video()
         self.replaced_during("sync", v, TR_SYNCED)
         self.run_(v)
-        self.assertIn("00:00:02,500 --> 00:00:04,500", extract(v, subs(v)[0]["index"]))
+        self.assertEqual(self.first_line(v), 2.5)
 
     def test_24_embedded_track_is_only_read_when_there_is_work(self):
         v = self.video("emb_es.mkv", tr=False)
